@@ -1,0 +1,40 @@
+# Built application & Gradle/Kotlin artifacts
+*.iml
+.gradle
+.kotlin/
+/build
+**/build/
+/captures
+.externalNativeBuild
+.cxx
+*.hprof
+*.log
+
+# Local configuration & secrets
+local.properties
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+keystore.properties
+
+# Android Studio machine-specific IDE files
+/.idea/caches
+/.idea/libraries
+/.idea/modules/
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+/.idea/deploymentTargetSelector.xml
+/.idea/deviceManager.xml
+
+# Non-Android / scratch directories
+/nextjs-reference/
+/scratch/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
