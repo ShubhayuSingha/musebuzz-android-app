@@ -8,12 +8,9 @@ import com.musebuzz.app.data.local.DownloadManager
 import com.musebuzz.app.data.local.LocalStorageManager
 import com.musebuzz.app.data.local.MuseBuzzDatabase
 import com.musebuzz.app.data.local.NetworkMonitor
-import com.musebuzz.app.data.local.SyncStatus
-import com.musebuzz.app.data.local.entities.LikedSongEntity
-import com.musebuzz.app.data.models.LikedSongRow
+import com.musebuzz.app.data.local.SyncManager
 import com.musebuzz.app.player.AudioPlayerManager
 import io.github.jan.supabase.auth.auth
-import io.github.jan.supabase.postgrest.from
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,7 +19,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
 
 object LikeManager {
 
@@ -38,54 +34,26 @@ object LikeManager {
         if (context != null) {
             savedAppContext = context.applicationContext
         }
-        val effectiveContext = context?.applicationContext ?: savedAppContext
+        val effectiveContext = context?.applicationContext ?: savedAppContext ?: return
         scope.launch(Dispatchers.IO) {
-            // 1. First, load existing local likes from Room immediately (Offline-first, unconditional)
-            if (effectiveContext != null) {
-                try {
-                    val db = MuseBuzzDatabase.getInstance(effectiveContext)
-                    val localLikedIds = db.likedSongDao().getAllLikedSongIds().first().toSet()
-                    if (localLikedIds.isNotEmpty()) {
-                        _likedSongIds.value = localLikedIds
-                        Log.i(TAG, "Loaded ${localLikedIds.size} likes from local Room database unconditionally")
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed reading local liked songs: ${e.message}")
-                }
+            // 1. Immediately hydrate from Room (Single Source of Truth)
+            try {
+                val db = MuseBuzzDatabase.getInstance(effectiveContext)
+                val localLikedIds = db.likedSongDao().getAllLikedSongIds().first().toSet()
+                _likedSongIds.value = localLikedIds
+                Log.i(TAG, "Loaded ${localLikedIds.size} likes from local Room database")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed reading local liked songs: ${e.message}")
             }
 
-            val user = Supabase.client.auth.currentUserOrNull() ?: return@launch
-
-            // 2. If online, fetch authoritative remote likes from Supabase and sync to Room
-            if (NetworkMonitor.isCurrentlyOnline()) {
+            // 2. Synchronize via SyncManager's single lock (flushes pending toggles before pulling remote)
+            if (NetworkMonitor.isCurrentlyOnline() && Supabase.client.auth.currentUserOrNull() != null) {
                 try {
-                    val rows = Supabase.client.from("liked_songs")
-                        .select {
-                            filter {
-                                eq("user_id", user.id)
-                            }
-                        }
-                        .decodeList<LikedSongRow>()
-
-                    val remoteIds = rows.map { it.songId }.toSet()
-                    _likedSongIds.value = remoteIds
-
-                    // Mirror to Room
-                    if (effectiveContext != null) {
-                        val db = MuseBuzzDatabase.getInstance(effectiveContext)
-                        val entities = rows.map {
-                            LikedSongEntity(
-                                user_id = user.id,
-                                song_id = it.songId,
-                                created_at = it.createdAt ?: Instant.now().toString(),
-                                sync_status = SyncStatus.SYNCED
-                            )
-                        }
-                        db.likedSongDao().insertLikedSongs(entities)
-                    }
-                    Log.i(TAG, "Synced ${remoteIds.size} likes from Supabase to local Room")
+                    val authoritativeIds = SyncManager.syncAndGetLikedSongIds(effectiveContext)
+                    _likedSongIds.value = authoritativeIds
+                    Log.i(TAG, "Synchronized ${authoritativeIds.size} likes via SyncManager (Room SSOT)")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed fetching remote liked songs from Supabase: ${e.message}")
+                    Log.w(TAG, "Failed synchronizing liked songs via SyncManager: ${e.message}")
                 }
             }
         }
@@ -97,7 +65,6 @@ object LikeManager {
             val effectiveUserId = user?.id
                 ?: LocalStorageManager.getActiveLocalUserId(context)
                 ?: "local_user"
-            val db = MuseBuzzDatabase.getInstance(context)
             val currentLiked = _likedSongIds.value
             val isCurrentlyLiked = currentLiked.contains(songId)
 
@@ -121,68 +88,16 @@ object LikeManager {
                 ).show()
             }
 
-            // 2. Persist to Room Outbox immediately
+            // 2. Persist to Room Outbox & sync under SyncManager's single mutex (prevents race with syncDown)
             try {
-                if (isCurrentlyLiked) {
-                    // Mark as PENDING_DELETE in Room
-                    db.likedSongDao().insertLikedSong(
-                        LikedSongEntity(
-                            user_id = effectiveUserId,
-                            song_id = songId,
-                            created_at = Instant.now().toString(),
-                            sync_status = SyncStatus.PENDING_DELETE
-                        )
-                    )
-                } else {
-                    // Mark as PENDING_INSERT in Room
-                    db.likedSongDao().insertLikedSong(
-                        LikedSongEntity(
-                            user_id = effectiveUserId,
-                            song_id = songId,
-                            created_at = Instant.now().toString(),
-                            sync_status = SyncStatus.PENDING_INSERT
-                        )
-                    )
-                }
+                SyncManager.saveAndSyncLikeToggle(
+                    context = context,
+                    songId = songId,
+                    isNowLiked = !isCurrentlyLiked,
+                    fallbackUserId = effectiveUserId
+                )
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to persist like change to Room: ${e.message}", e)
-            }
-
-            // 3. If online and authenticated, immediately sync to Supabase and mark SYNCED
-            if (NetworkMonitor.isCurrentlyOnline() && user != null) {
-                try {
-                    if (isCurrentlyLiked) {
-                        Supabase.client.from("liked_songs")
-                            .delete {
-                                filter {
-                                    eq("user_id", user.id)
-                                    eq("song_id", songId)
-                                }
-                            }
-                        db.likedSongDao().deleteLikedSong(songId)
-                    } else {
-                        Supabase.client.from("liked_songs")
-                            .insert(
-                                LikedSongRow(
-                                    userId = user.id,
-                                    songId = songId
-                                )
-                            )
-                        db.likedSongDao().insertLikedSong(
-                            LikedSongEntity(
-                                user_id = user.id,
-                                song_id = songId,
-                                created_at = Instant.now().toString(),
-                                sync_status = SyncStatus.SYNCED
-                            )
-                        )
-                    }
-                    Log.i(TAG, "Immediate sync to Supabase succeeded for song $songId (liked=${!isCurrentlyLiked})")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Network error updating Supabase for song $songId; kept in Room outbox for later sync: ${e.message}")
-                }
-            } else {
-                Log.i(TAG, "Device is offline or session restoring. Like operation for song $songId queued in Room outbox.")
+                Log.e(TAG, "Failed saving/syncing like toggle for $songId: ${e.message}", e)
             }
 
             // 4. Auto-download or remove if Liked Songs collection is downloaded

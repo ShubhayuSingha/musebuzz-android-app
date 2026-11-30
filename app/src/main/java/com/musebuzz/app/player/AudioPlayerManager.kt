@@ -9,21 +9,24 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.musebuzz.app.data.AutoplayManager
 import com.musebuzz.app.data.Supabase
 import com.musebuzz.app.data.local.DownloadManager
 import com.musebuzz.app.data.local.ImageBucket
 import com.musebuzz.app.data.local.LocalStorageManager
 import com.musebuzz.app.data.local.MuseBuzzDatabase
 import com.musebuzz.app.data.local.NetworkMonitor
+import com.musebuzz.app.data.local.PlaybackOutboxStore
+import com.musebuzz.app.data.local.PlaybackSyncWorker
+import com.musebuzz.app.data.local.ReconcilePlaybackDecision
+import com.musebuzz.app.data.local.SyncManager
 import com.musebuzz.app.data.local.SyncStatus
 import com.musebuzz.app.data.local.entities.AlbumEntity
 import com.musebuzz.app.data.local.entities.ArtistEntity
 import com.musebuzz.app.data.local.entities.ListeningHistoryEntity
 import com.musebuzz.app.data.local.entities.PlaybackStateEntity
 import com.musebuzz.app.data.local.entities.SongEntity
-import com.musebuzz.app.data.local.entities.UserContextSettingEntity
 import com.musebuzz.app.data.models.ContextInfo
-import com.musebuzz.app.data.models.ListeningHistoryRow
 import com.musebuzz.app.data.models.PlaybackStateRow
 import com.musebuzz.app.data.models.PriorityQueueItem
 import com.musebuzz.app.data.models.QueueStateJson
@@ -44,11 +47,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -69,6 +70,7 @@ data class LocalPlaybackSnapshot(
     val autoplayTracks: List<AudioTrack> = emptyList(),
     val progressMs: Long = 0L,
     val isShuffled: Boolean = false,
+    val isPlayingAutoplay: Boolean = false,
     val contextTitle: String? = "Queue",
     val contextId: String? = null,
     val contextType: String? = null,
@@ -124,8 +126,16 @@ object AudioPlayerManager {
     private var isQueueResolutionIncomplete = false
     private val restoreSessionMutex = Mutex()
 
+    // AI Autoplay Engine Guards
+    @Volatile
+    private var queueSessionVersion: Long = 0L
+    @Volatile
+    private var isFetchingAutoplay: Boolean = false
+    private var lastAutoplayAttemptKey: String? = null
+
     // Listening History Telemetry Tracker State
     private var trackedSongId: String? = null
+    private var trackedHistoryEventId: String? = null
     private var trackedSongDurationSeconds: Long = 0L
     private var trackedContextType: String? = null
     private var activeListeningStartTimeMs: Long? = null
@@ -174,6 +184,9 @@ object AudioPlayerManager {
             NetworkMonitor.isOnline.collect { online ->
                 if (online) {
                     enrichMissingActiveMetadata(context)
+                    checkAndTriggerAutoplay()
+                } else {
+                    purgeAutoplayIfOffline()
                 }
             }
         }
@@ -289,24 +302,39 @@ object AudioPlayerManager {
                     val state = _playerState.value
                     if (state.currentTrack?.song?.id != songId) {
                         // Advanced to next track (e.g. automatically at end of track or via seek)
-                        if (state.bucketB.isNotEmpty() && state.bucketB.first().song.id == songId) {
-                            val nextPriority = state.bucketB.first()
-                            _playerState.value = state.copy(
-                                currentTrack = nextPriority,
-                                bucketB = state.bucketB.drop(1),
-                                isPlayingPriority = true,
-                                isPlayingAutoplay = false,
-                                isPlaying = true,
-                                currentPositionMs = 0L,
-                                durationMs = ((nextPriority.song.durationSeconds ?: 0L) * 1000L).coerceAtLeast(0L)
-                            )
-                        } else if (state.bucketA.isNotEmpty()) {
-                            val currentIdx = state.bucketA.indexOfFirst { it.song.id == songId }
-                            if (currentIdx != -1) {
-                                val track = state.bucketA[currentIdx]
+                        val priorityMatch = state.bucketB.isNotEmpty() && state.bucketB.first().song.id == songId
+                        val bucketAIdx = state.bucketA.indexOfFirst { it.song.id == songId }
+                        val autoplayIdx = state.autoplay.indexOfFirst { it.song.id == songId }
+
+                        when {
+                            priorityMatch -> {
+                                val nextPriority = state.bucketB.first()
+                                _playerState.value = state.copy(
+                                    currentTrack = nextPriority,
+                                    bucketB = state.bucketB.drop(1),
+                                    isPlayingPriority = true,
+                                    isPlayingAutoplay = false,
+                                    isPlaying = true,
+                                    currentPositionMs = 0L,
+                                    durationMs = ((nextPriority.song.durationSeconds ?: 0L) * 1000L).coerceAtLeast(0L)
+                                )
+                            }
+                            state.isPlayingAutoplay && autoplayIdx != -1 -> {
+                                val track = state.autoplay[autoplayIdx]
                                 _playerState.value = state.copy(
                                     currentTrack = track,
-                                    contextIndex = currentIdx,
+                                    isPlayingPriority = false,
+                                    isPlayingAutoplay = true,
+                                    isPlaying = true,
+                                    currentPositionMs = 0L,
+                                    durationMs = ((track.song.durationSeconds ?: 0L) * 1000L).coerceAtLeast(0L)
+                                )
+                            }
+                            bucketAIdx != -1 -> {
+                                val track = state.bucketA[bucketAIdx]
+                                _playerState.value = state.copy(
+                                    currentTrack = track,
+                                    contextIndex = bucketAIdx,
                                     lastActiveContextTrack = track,
                                     isPlayingPriority = false,
                                     isPlayingAutoplay = false,
@@ -315,10 +343,8 @@ object AudioPlayerManager {
                                     durationMs = ((track.song.durationSeconds ?: 0L) * 1000L).coerceAtLeast(0L)
                                 )
                             }
-                        } else if (state.autoplay.isNotEmpty()) {
-                            val currentIdx = state.autoplay.indexOfFirst { it.song.id == songId }
-                            if (currentIdx != -1) {
-                                val track = state.autoplay[currentIdx]
+                            autoplayIdx != -1 -> {
+                                val track = state.autoplay[autoplayIdx]
                                 _playerState.value = state.copy(
                                     currentTrack = track,
                                     isPlayingPriority = false,
@@ -334,6 +360,7 @@ object AudioPlayerManager {
                         val newCurrent = _playerState.value.currentTrack
                         if (newCurrent != null) {
                             trackedSongId = newCurrent.song.id
+                            trackedHistoryEventId = java.util.UUID.randomUUID().toString()
                             trackedSongDurationSeconds = newCurrent.song.durationSeconds ?: 0L
                             trackedContextType = _playerState.value.activeContextType
                             accumulatedListeningSeconds = 0.0
@@ -344,6 +371,7 @@ object AudioPlayerManager {
                             player.removeMediaItem(0)
                         }
                         preloadNextTrack()
+                        checkAndTriggerAutoplay()
                         schedulePlaybackStateSync(immediate = true)
                     } else {
                         val trackDurationMs = if (player.duration > 0) {
@@ -410,12 +438,14 @@ object AudioPlayerManager {
         activeListeningStartTimeMs = null
 
         val songIdToLog = trackedSongId
+        val historyIdToLog = trackedHistoryEventId
         val durationListened = accumulatedListeningSeconds
         val totalDuration = trackedSongDurationSeconds
         val contextTypeToLog = trackedContextType
 
         accumulatedListeningSeconds = 0.0
         trackedSongId = null
+        trackedHistoryEventId = null
         trackedSongDurationSeconds = 0L
         trackedContextType = null
 
@@ -423,130 +453,165 @@ object AudioPlayerManager {
         if (songIdToLog != null && durationListened >= 5.0) {
             val isCompleted = totalDuration > 0 && durationListened >= (totalDuration * 0.9)
             val isSkipped = durationListened < 30.0
+            val ctx = applicationContext ?: return
 
             scope.launch(Dispatchers.IO) {
-                val user = Supabase.client.auth.currentUserOrNull() ?: return@launch
-                val rowId = java.util.UUID.randomUUID().toString()
-                val payload = ListeningHistoryRow(
+                val userId = resolveLocalOrAuthUserId(ctx)
+                val rowId = historyIdToLog ?: java.util.UUID.randomUUID().toString()
+                val entry = ListeningHistoryEntity(
                     id = rowId,
-                    userId = user.id,
-                    songId = songIdToLog,
-                    contextType = contextTypeToLog,
-                    playedAt = java.time.Instant.now().toString(),
-                    durationListened = durationListened.toInt(),
+                    user_id = userId,
+                    song_id = songIdToLog,
+                    context_type = contextTypeToLog,
+                    played_at = java.time.Instant.now().toString(),
+                    duration_listened = durationListened.toInt(),
                     skipped = isSkipped,
-                    completed = isCompleted
+                    completed = isCompleted,
+                    sync_status = SyncStatus.PENDING_INSERT
                 )
-
-                // 1. Cache into local Room outbox
-                applicationContext?.let { ctx ->
-                    try {
-                        val db = MuseBuzzDatabase.getInstance(ctx)
-                        db.listeningHistoryDao().insertHistory(
-                            ListeningHistoryEntity(
-                                id = rowId,
-                                user_id = user.id,
-                                song_id = songIdToLog,
-                                context_type = contextTypeToLog,
-                                played_at = payload.playedAt,
-                                duration_listened = payload.durationListened,
-                                skipped = payload.skipped,
-                                completed = payload.completed,
-                                sync_status = SyncStatus.PENDING_INSERT
-                            )
-                        )
-                    } catch (e: Exception) {
-                        Log.e("ListeningHistory", "Failed caching listening history to Room: ${e.message}")
-                    }
-                }
-
-                // 2. If online, send to Supabase and mark SYNCED
-                if (NetworkMonitor.isCurrentlyOnline()) {
-                    try {
-                        Supabase.client.from("listening_history").insert(payload)
-                        applicationContext?.let { ctx ->
-                            MuseBuzzDatabase.getInstance(ctx).listeningHistoryDao().markHistorySynced(rowId)
-                        }
-                        Log.i("ListeningHistory", "SUCCESS: Logged history for song $songIdToLog: duration=${durationListened.toInt()}s, skipped=$isSkipped, completed=$isCompleted, context=$contextTypeToLog")
-                    } catch (e: Exception) {
-                        Log.w("ListeningHistory", "Failed to insert listening history (queued in Room): ${e.message}")
-                    }
-                } else {
-                    Log.i("ListeningHistory", "Device offline: listening history queued in Room outbox for song $songIdToLog")
-                }
+                SyncManager.recordAndSyncListeningHistory(ctx, entry)
             }
         }
     }
 
-    fun flushFinalSessionSync(forcedPositionMs: Long? = null) {
+    private fun resolveLocalOrAuthUserId(ctx: Context): String {
+        return Supabase.client.auth.currentUserOrNull()?.id
+            ?: Supabase.client.auth.currentSessionOrNull()?.user?.id
+            ?: LocalStorageManager.getActiveLocalUserId(ctx)
+            ?: "local_user"
+    }
+
+    private fun buildQueueStateElement(state: PlayerState, activeSongId: String): kotlinx.serialization.json.JsonElement {
+        val sourceIds = (state.sourceContextTracks.ifEmpty { state.bucketA })
+            .map { it.song.id }
+            .filter { it.isNotBlank() }
+
+        val shuffledIds = if (state.isShuffled) {
+            state.bucketA.map { it.song.id }.filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+
+        val priorityItems = state.bucketB.map { PriorityQueueItem(id = it.song.id) }.filter { it.id.isNotBlank() }
+        val autoplayIds = state.autoplay.map { it.song.id }.filter { it.isNotBlank() }
+
+        val contextInfo = if (!state.activeContextTitle.isNullOrBlank()) {
+            ContextInfo(
+                id = state.activeContextId,
+                type = state.activeContextType,
+                title = state.activeContextTitle
+            )
+        } else null
+
+        val queueStateObj = QueueStateJson(
+            ids = sourceIds,
+            priority = priorityItems,
+            autoplay = autoplayIds,
+            isShuffled = state.isShuffled,
+            shuffledOrder = shuffledIds,
+            isPlayingPriority = state.isPlayingPriority,
+            isPlayingAutoplay = state.isPlayingAutoplay,
+            lastActiveId = state.lastActiveContextTrack?.song?.id ?: activeSongId,
+            context = contextInfo
+        )
+        return json.encodeToJsonElement(queueStateObj)
+    }
+
+    fun flushFinalSessionSync(forcedPositionMs: Long? = null, fallbackContext: Context? = null) {
         if (isFlushingFinalSession) {
             Log.w("PlaybackSync", "flushFinalSessionSync: already running, skipping re-entry")
             return
         }
         isFlushingFinalSession = true
 
-        val exactPos = forcedPositionMs
-            ?: mediaController?.currentPosition?.coerceAtLeast(0L)
-            ?: _playerState.value.currentPositionMs
-        // Commit immediately to flash storage before task removal can kill background threads!
-        saveLocalPlaybackSnapshot(exactPos)
-
         try {
-            Log.i("PlaybackSync", "flushFinalSessionSync START: forcedPositionMs=$forcedPositionMs")
-            runBlocking(Dispatchers.IO) {
-                withTimeoutOrNull(3000L) {
-                    val user = Supabase.client.auth.currentUserOrNull()
+            val ctx = applicationContext ?: fallbackContext?.applicationContext
+            val state = _playerState.value
 
-                    // 1. Flush listening history (only if authenticated)
-                    activeListeningStartTimeMs?.let { start ->
-                        accumulatedListeningSeconds += (System.currentTimeMillis() - start) / 1000.0
-                    }
-                    activeListeningStartTimeMs = null
+            // On OEMs like ColorOS/Realme, the OS may SIGKILL the live app process on Recents swipe
+            // and spawn a fresh process solely to invoke PlaybackService.onTaskRemoved().
+            // In that cold process, currentTrack is null, so preserve existing snapshot/WAL and trigger Worker.
+            if (state.currentTrack == null) {
+                if (ctx != null && PlaybackOutboxStore.hasPendingEntries(ctx)) {
+                    PlaybackSyncWorker.enqueue(ctx)
+                    Log.i("PlaybackSync", "flushFinalSessionSync: Cold process detected pending WAL from killed process; enqueued PlaybackSyncWorker")
+                }
+                return
+            }
 
-                    val songIdToLog = trackedSongId
-                    val durationListened = accumulatedListeningSeconds
-                    val totalDuration = trackedSongDurationSeconds
-                    val contextTypeToLog = trackedContextType
+            val exactPos = (forcedPositionMs
+                ?: mediaController?.currentPosition?.coerceAtLeast(0L)
+                ?: state.currentPositionMs).coerceAtLeast(0L)
+            val finalUpdatedAtIso = java.time.Instant.now().toString()
 
-                    accumulatedListeningSeconds = 0.0
-                    trackedSongId = null
-                    trackedSongDurationSeconds = 0L
-                    trackedContextType = null
+            syncJob?.cancel()
+            _playerState.value = state.copy(
+                isPlaying = false,
+                currentPositionMs = exactPos
+            )
 
-                    if (user != null && songIdToLog != null && durationListened >= 5.0) {
-                        val isCompleted = totalDuration > 0 && durationListened >= (totalDuration * 0.9)
-                        val isSkipped = durationListened < 30.0
-                        val payload = ListeningHistoryRow(
-                            userId = user.id,
+            // 1. Synchronously commit cold-start UI snapshot cache (.commit())
+            saveLocalPlaybackSnapshot(exactPos, finalUpdatedAtIso)
+
+            if (ctx != null) {
+                val userId = resolveLocalOrAuthUserId(ctx)
+                val activeSongId = state.currentTrack.song.id
+
+                // 2. Synchronously commit final playback_state to crash-safe WAL (.commit())
+                if (!isQueueResolutionIncomplete && activeSongId.isNotBlank()) {
+                    val queueJsonStr = buildQueueStateElement(state, activeSongId).toString()
+                    PlaybackOutboxStore.commitPendingPlayback(
+                        ctx,
+                        PlaybackOutboxStore.PendingPlaybackEntry(
+                            ownerUserId = userId,
+                            activeSongId = activeSongId,
+                            isPlaying = false,
+                            progressMs = exactPos.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                            queueStateJson = queueJsonStr,
+                            updatedAtIso = finalUpdatedAtIso
+                        )
+                    )
+                }
+
+                // 3. Synchronously commit final listening_history item to crash-safe WAL (.commit())
+                activeListeningStartTimeMs?.let { start ->
+                    accumulatedListeningSeconds += (System.currentTimeMillis() - start) / 1000.0
+                }
+                activeListeningStartTimeMs = null
+
+                val songIdToLog = trackedSongId
+                val historyIdToLog = trackedHistoryEventId
+                val durationListened = accumulatedListeningSeconds
+                val totalDuration = trackedSongDurationSeconds
+                val contextTypeToLog = trackedContextType
+
+                accumulatedListeningSeconds = 0.0
+                trackedSongId = null
+                trackedHistoryEventId = null
+                trackedSongDurationSeconds = 0L
+                trackedContextType = null
+
+                if (songIdToLog != null && durationListened >= 5.0) {
+                    val isCompleted = totalDuration > 0 && durationListened >= (totalDuration * 0.9)
+                    val isSkipped = durationListened < 30.0
+                    PlaybackOutboxStore.appendPendingHistory(
+                        ctx,
+                        PlaybackOutboxStore.PendingHistoryEntry(
+                            id = historyIdToLog ?: java.util.UUID.randomUUID().toString(),
+                            ownerUserId = userId,
                             songId = songIdToLog,
                             contextType = contextTypeToLog,
-                            playedAt = java.time.Instant.now().toString(),
+                            playedAt = finalUpdatedAtIso,
                             durationListened = durationListened.toInt(),
                             skipped = isSkipped,
                             completed = isCompleted
                         )
-                        try {
-                            Supabase.client.from("listening_history").insert(payload)
-                            Log.i("ListeningHistory", "flushFinalSessionSync: Logged history for song $songIdToLog: duration=${durationListened.toInt()}s")
-                        } catch (e: Exception) {
-                            Log.e("ListeningHistory", "flushFinalSessionSync: Failed to insert history: ${e.message}", e)
-                        }
-                    }
-
-                    // 2. Final playback state sync (stop playing & save exact position)
-                    syncJob?.cancel()
-                    val exactPosition = forcedPositionMs
-                        ?: mediaController?.currentPosition?.coerceAtLeast(0L)
-                        ?: _playerState.value.currentPositionMs
-
-                    _playerState.value = _playerState.value.copy(
-                        isPlaying = false,
-                        currentPositionMs = exactPosition
                     )
-                    Log.i("PlaybackSync", "flushFinalSessionSync: Syncing final state with position=$exactPosition ms")
-                    syncPlaybackStateToSupabase()
-                    Log.i("PlaybackSync", "flushFinalSessionSync: SUCCESS synced final state with position=$exactPosition ms")
                 }
+
+                // 4. Hand off Supabase upload to OS-managed WorkManager so process kill cannot drop sync
+                PlaybackSyncWorker.enqueue(ctx)
+                Log.i("PlaybackSync", "flushFinalSessionSync: Committed WAL snapshot & enqueued PlaybackSyncWorker at $exactPos ms")
             }
         } catch (e: Exception) {
             Log.e("PlaybackSync", "flushFinalSessionSync error: ${e.message}", e)
@@ -580,6 +645,7 @@ object AudioPlayerManager {
 
     data class ParsedQueue(
         val isShuffled: Boolean,
+        val isPlayingAutoplay: Boolean,
         val contextIds: List<String>,
         val priorityIds: List<String>,
         val autoplayIds: List<String>,
@@ -591,11 +657,12 @@ object AudioPlayerManager {
 
     private fun parseQueueJson(rawString: String?): ParsedQueue {
         if (rawString.isNullOrBlank()) {
-            return ParsedQueue(false, emptyList(), emptyList(), emptyList(), "Queue", null, null, emptyList())
+            return ParsedQueue(false, false, emptyList(), emptyList(), emptyList(), "Queue", null, null, emptyList())
         }
         return try {
             val parsedQueue = json.decodeFromString<QueueStateJson>(rawString)
             val isShuffled = parsedQueue.isShuffled ?: false
+            val isPlayingAutoplay = parsedQueue.isPlayingAutoplay ?: false
             val shuffledOrder = parsedQueue.shuffledOrder?.filter { it.isNotBlank() } ?: emptyList()
             val originalIds = parsedQueue.ids?.filter { it.isNotBlank() } ?: emptyList()
             val activeContextIds = if (isShuffled && shuffledOrder.isNotEmpty()) shuffledOrder else originalIds
@@ -604,10 +671,10 @@ object AudioPlayerManager {
             val contextTitle = parsedQueue.context?.title ?: "Queue"
             val contextId = parsedQueue.context?.id
             val contextType = parsedQueue.context?.type
-            ParsedQueue(isShuffled, activeContextIds, priorityIds, autoplayIds, contextTitle, contextId, contextType, shuffledOrder)
+            ParsedQueue(isShuffled, isPlayingAutoplay, activeContextIds, priorityIds, autoplayIds, contextTitle, contextId, contextType, shuffledOrder)
         } catch (e: Exception) {
             Log.e("PlaybackSync", "Failed to parse queueState: ${e.message}")
-            ParsedQueue(false, emptyList(), emptyList(), emptyList(), "Queue", null, null, emptyList())
+            ParsedQueue(false, false, emptyList(), emptyList(), emptyList(), "Queue", null, null, emptyList())
         }
     }
 
@@ -817,6 +884,7 @@ object AudioPlayerManager {
         bucketBTracks: List<AudioTrack>,
         autoplayTracks: List<AudioTrack>,
         isShuffled: Boolean,
+        isPlayingAutoplay: Boolean,
         contextTitle: String,
         contextId: String?,
         contextType: String?,
@@ -826,6 +894,9 @@ object AudioPlayerManager {
     ) {
         val targetActiveTrack = activeTrack ?: allTracks.getOrNull(activeIndex)
         val targetTrackId = targetActiveTrack?.song?.id
+        val effectiveIsPlayingAutoplay = isPlayingAutoplay &&
+            targetTrackId != null &&
+            autoplayTracks.any { it.song.id == targetTrackId }
 
         // 1. Update _playerState IMMEDIATELY so UI and hasActiveSession() reflect restored queue without waiting for MediaController bind
         withContext(Dispatchers.Main.immediate) {
@@ -844,6 +915,7 @@ object AudioPlayerManager {
                 bucketB = bucketBTracks,
                 autoplay = autoplayTracks,
                 isShuffled = isShuffled,
+                isPlayingAutoplay = effectiveIsPlayingAutoplay,
                 activeContextTitle = contextTitle,
                 activeContextId = contextId,
                 activeContextType = contextType,
@@ -869,10 +941,17 @@ object AudioPlayerManager {
                 val cur = _playerState.value
                 if (!cur.isPlaying && cur.currentTrack?.song?.id == targetTrackId && controller != null && exoItem != null) {
                     isRestoringSession = true
+                    queueSessionVersion++
+                    lastAutoplayAttemptKey = null
                     controller.setMediaItem(exoItem, restoreProgressMs)
                     controller.prepare()
                     controller.pause()
-                    preloadNextTrack()
+                    if (!NetworkMonitor.isCurrentlyOnline()) {
+                        purgeAutoplayIfOffline()
+                    } else {
+                        preloadNextTrack()
+                        checkAndTriggerAutoplay()
+                    }
                 }
                 Log.i("PlaybackSync", "applyRestoredSession: Restored song=${targetActiveTrack?.song?.title}, queue=${bucketATracks.size}, progress=${restoreProgressMs}ms, isShuffled=$isShuffled")
             } finally {
@@ -1036,6 +1115,7 @@ object AudioPlayerManager {
                 autoplayTracks = state.autoplay,
                 progressMs = pos,
                 isShuffled = state.isShuffled,
+                isPlayingAutoplay = state.isPlayingAutoplay,
                 contextTitle = state.activeContextTitle ?: "Queue",
                 contextId = state.activeContextId,
                 contextType = state.activeContextType,
@@ -1075,6 +1155,8 @@ object AudioPlayerManager {
             val refreshedSource = snapshot.sourceContextTracks.ifEmpty { snapshot.bucketATracks }.map(::refreshTrackImageUri)
             val refreshedBucketB = snapshot.bucketBTracks.map(::refreshTrackImageUri)
             val refreshedAutoplay = snapshot.autoplayTracks.map(::refreshTrackImageUri)
+            val restoredIsPlayingAutoplay = snapshot.isPlayingAutoplay &&
+                refreshedAutoplay.any { it.song.id == refreshedActive.song.id }
 
             // Hydrate StateFlow synchronously when called on Main thread so frame 1 & subsequent checks see full queue
             if (Looper.myLooper() == Looper.getMainLooper() && !_playerState.value.isPlaying) {
@@ -1089,6 +1171,7 @@ object AudioPlayerManager {
                     bucketB = refreshedBucketB,
                     autoplay = refreshedAutoplay,
                     isShuffled = snapshot.isShuffled,
+                    isPlayingAutoplay = restoredIsPlayingAutoplay,
                     activeContextTitle = snapshot.contextTitle ?: "Queue",
                     activeContextId = snapshot.contextId,
                     activeContextType = snapshot.contextType,
@@ -1108,6 +1191,7 @@ object AudioPlayerManager {
                     bucketBTracks = refreshedBucketB,
                     autoplayTracks = refreshedAutoplay,
                     isShuffled = snapshot.isShuffled,
+                    isPlayingAutoplay = restoredIsPlayingAutoplay,
                     contextTitle = snapshot.contextTitle ?: "Queue",
                     contextId = snapshot.contextId,
                     contextType = snapshot.contextType,
@@ -1142,166 +1226,142 @@ object AudioPlayerManager {
             restoreSessionMutex.withLock {
                 val db = MuseBuzzDatabase.getInstance(context)
                 val currentUser = Supabase.client.auth.currentUserOrNull()
+                val snapshotUpdatedAt = context.getSharedPreferences("playback_snapshot_pref", Context.MODE_PRIVATE)
+                    .getString("last_playback_snapshot", null)
+                    ?.let { raw -> runCatching { json.decodeFromString<LocalPlaybackSnapshot>(raw).updatedAtIso }.getOrNull() }
+                    ?: ""
 
-                // 1. OFFLINE-FIRST: Check local Room DB
-                var localEntity: PlaybackStateEntity? = null
-                try {
-                    localEntity = db.playbackStateDao().getPlaybackState()
-                        ?: db.playbackStateDao().getLatestPlaybackState()
+                // Single Gatekeeper: promotes any WAL outbox into Room, runs deterministic LWW vs Supabase,
+                // and pushes local back up if local PENDING_UPDATE won!
+                when (val decision = SyncManager.reconcilePlaybackForRestore(context)) {
+                    is ReconcilePlaybackDecision.UseLocal -> {
+                        val localEntity = decision.entity
+                        if (localEntity != null && !_playerState.value.isPlaying) {
+                            val activeSongId = localEntity.active_song_id
+                            val pq = parseQueueJson(localEntity.queue_state)
+                            val allIds = (pq.contextIds + pq.priorityIds + pq.autoplayIds + (activeSongId ?: "")).filter { it.isNotBlank() }.distinct()
 
-                    if (localEntity != null && !_playerState.value.isPlaying) {
-                        val activeSongId = localEntity.active_song_id
-                        val pq = parseQueueJson(localEntity.queue_state)
-                        val allIds = (pq.contextIds + pq.priorityIds + pq.autoplayIds + (activeSongId ?: "")).filter { it.isNotBlank() }.distinct()
+                            val roomIsNewerThanSnapshot = snapshotUpdatedAt.isBlank() ||
+                                try {
+                                    java.time.Instant.parse(localEntity.updated_at).isAfter(java.time.Instant.parse(snapshotUpdatedAt))
+                                } catch (_: Exception) {
+                                    localEntity.updated_at > snapshotUpdatedAt
+                                }
 
-                        if (allIds.isNotEmpty()) {
-                            val tracks = resolveTracksLocally(allIds, db)
-                            if (tracks.size < allIds.size) {
-                                isQueueResolutionIncomplete = true
-                                Log.w("PlaybackSync", "restoreSession: Local Room resolved ${tracks.size}/${allIds.size} tracks (marking incomplete to protect queue)")
-                            }
+                            if (allIds.isNotEmpty() && (_playerState.value.currentTrack == null || roomIsNewerThanSnapshot)) {
+                                val tracks = resolveTracksLocally(allIds, db)
+                                if (tracks.size < allIds.size) {
+                                    isQueueResolutionIncomplete = true
+                                    Log.w("PlaybackSync", "restoreSession: Local Room resolved ${tracks.size}/${allIds.size} tracks (marking incomplete to protect queue)")
+                                }
 
-                            val trackMap = tracks.associateBy { it.song.id }
-                            val bucketATracks = pq.contextIds.mapNotNull { trackMap[it] }
-                            val bucketBTracks = pq.priorityIds.mapNotNull { trackMap[it] }
-                            val autoplayTracks = pq.autoplayIds.mapNotNull { trackMap[it] }
-                            val activeTrack = activeSongId?.let { trackMap[it] } ?: bucketATracks.firstOrNull() ?: tracks.firstOrNull()
+                                val trackMap = tracks.associateBy { it.song.id }
+                                val bucketATracks = pq.contextIds.mapNotNull { trackMap[it] }
+                                val bucketBTracks = pq.priorityIds.mapNotNull { trackMap[it] }
+                                val autoplayTracks = pq.autoplayIds.mapNotNull { trackMap[it] }
+                                val activeTrack = activeSongId?.let { trackMap[it] } ?: bucketATracks.firstOrNull() ?: tracks.firstOrNull()
 
-                            val curState = _playerState.value
-                            val currentTotalCount = (curState.bucketA + curState.bucketB + curState.autoplay).distinctBy { it.song.id }.size
-                            val roomTracks = (bucketATracks + bucketBTracks + autoplayTracks + listOfNotNull(activeTrack)).distinctBy { it.song.id }
+                                if (activeTrack != null) {
+                                    val roomTracks = (bucketATracks + bucketBTracks + autoplayTracks + activeTrack).distinctBy { it.song.id }
+                                    val activeIndex = roomTracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
+                                    val contextIdx = bucketATracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
+                                    val progressMs = localEntity.progress_ms?.toLong() ?: 0L
 
-                            val shouldApplyRoom = activeTrack != null && (
-                                curState.currentTrack == null ||
-                                    (roomTracks.size > currentTotalCount) ||
-                                    (roomTracks.size == currentTotalCount && tracks.size == allIds.size)
-                            )
-
-                            if (shouldApplyRoom) {
-                                val activeIndex = roomTracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
-                                val contextIdx = bucketATracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
-                                val progressMs = localEntity.progress_ms?.toLong() ?: 0L
-
-                                applyRestoredSession(
-                                    activeTrack = activeTrack,
-                                    allTracks = roomTracks,
-                                    bucketATracks = bucketATracks,
-                                    sourceContextTracks = bucketATracks,
-                                    bucketBTracks = bucketBTracks,
-                                    autoplayTracks = autoplayTracks,
-                                    isShuffled = pq.isShuffled,
-                                    contextTitle = pq.contextTitle,
-                                    contextId = pq.contextId,
-                                    contextType = pq.contextType,
-                                    contextIdx = contextIdx,
-                                    activeIndex = activeIndex,
-                                    restoreProgressMs = progressMs
-                                )
-                                Log.i("PlaybackSync", "restoreSession: Offline Room session restored (${activeTrack.song.title}, queue=${bucketATracks.size})")
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w("PlaybackSync", "restoreSession: Local restore exception: ${e.message}", e)
-                }
-
-                // 2. ONLINE-SYNC: If online and authenticated, check remote with LWW (or heal incomplete local resolution)
-                if (NetworkMonitor.isCurrentlyOnline() && currentUser != null) {
-                    try {
-                        val stateRow = Supabase.client.from("playback_state")
-                            .select {
-                                filter { eq("user_id", currentUser.id) }
-                            }
-                            .decodeSingleOrNull<PlaybackStateRow>()
-
-                        if (stateRow != null && stateRow.activeSongId != null) {
-                            val remoteUpdatedAt = stateRow.updatedAt ?: ""
-                            val localUpdatedAt = localEntity?.updated_at ?: ""
-
-                            val remoteIsNewer = try {
-                                if (localUpdatedAt.isBlank()) true
-                                else if (remoteUpdatedAt.isBlank()) false
-                                else java.time.Instant.parse(remoteUpdatedAt).isAfter(java.time.Instant.parse(localUpdatedAt))
-                            } catch (_: Exception) {
-                                localUpdatedAt.isBlank()
-                            }
-
-                            // Active Playback Guard: Never interrupt user if they started playback while sync was running
-                            if ((remoteIsNewer || isQueueResolutionIncomplete || _playerState.value.currentTrack == null) &&
-                                (!_playerState.value.isPlaying)
-                            ) {
-                                val activeSongId = stateRow.activeSongId
-                                val rawQueueString = try {
-                                    stateRow.queueState?.let { q ->
-                                        try { q.jsonPrimitive.content } catch (_: Exception) { q.toString() }
-                                    }
-                                } catch (_: Exception) { null }
-
-                                val pq = parseQueueJson(rawQueueString)
-                                val allIds = (pq.contextIds + pq.priorityIds + pq.autoplayIds + activeSongId).filter { it.isNotBlank() }.distinct()
-
-                                if (allIds.isNotEmpty()) {
-                                    var remoteTracks = resolveTracksRemotely(allIds)
-                                    // If remote is missing any tracks, fall back to local DB
-                                    if (remoteTracks.size < allIds.size) {
-                                        val missingIds = allIds - remoteTracks.map { it.song.id }.toSet()
-                                        val localFallback = resolveTracksLocally(missingIds, db)
-                                        remoteTracks = (remoteTracks + localFallback).distinctBy { it.song.id }
-                                    }
-
-                                    isQueueResolutionIncomplete = remoteTracks.size < allIds.size
-
-                                    val trackMap = remoteTracks.associateBy { it.song.id }
-                                    val bucketATracks = pq.contextIds.mapNotNull { trackMap[it] }
-                                    val bucketBTracks = pq.priorityIds.mapNotNull { trackMap[it] }
-                                    val autoplayTracks = pq.autoplayIds.mapNotNull { trackMap[it] }
-                                    val activeTrack = trackMap[activeSongId] ?: bucketATracks.firstOrNull() ?: remoteTracks.firstOrNull()
-
-                                    if (activeTrack != null) {
-                                        val allTracks = (bucketATracks + bucketBTracks + autoplayTracks + activeTrack).distinctBy { it.song.id }
-                                        val activeIndex = allTracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
-                                        val contextIdx = bucketATracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
-                                        val progressMs = stateRow.progressMs?.toLong() ?: 0L
-
-                                        // Persist resolved tracks into Room so next offline cold-start has full queue metadata!
-                                        cacheTracksInRoom(allTracks, db)
-
-                                        applyRestoredSession(
-                                            activeTrack = activeTrack,
-                                            allTracks = allTracks,
-                                            bucketATracks = bucketATracks,
-                                            sourceContextTracks = bucketATracks,
-                                            bucketBTracks = bucketBTracks,
-                                            autoplayTracks = autoplayTracks,
-                                            isShuffled = pq.isShuffled,
-                                            contextTitle = pq.contextTitle,
-                                            contextId = pq.contextId,
-                                            contextType = pq.contextType,
-                                            contextIdx = contextIdx,
-                                            activeIndex = activeIndex,
-                                            restoreProgressMs = progressMs
-                                        )
-
-                                        // Persist remote state to local Room and snapshot so local is up to date
-                                        val effectiveUpdatedAt = remoteUpdatedAt.ifBlank { java.time.Instant.now().toString() }
-                                        db.playbackStateDao().savePlaybackState(
-                                            PlaybackStateEntity(
-                                                user_id = currentUser.id,
-                                                active_song_id = activeSongId,
-                                                is_playing = stateRow.isPlaying,
-                                                progress_ms = stateRow.progressMs,
-                                                queue_state = rawQueueString ?: "",
-                                                updated_at = effectiveUpdatedAt
-                                            )
-                                        )
-                                        saveLocalPlaybackSnapshot(progressMs, effectiveUpdatedAt)
-                                        Log.i("PlaybackSync", "restoreSession: Remote session applied (LWW) and saved to Room (${allTracks.size} tracks)")
-                                    }
+                                    applyRestoredSession(
+                                        activeTrack = activeTrack,
+                                        allTracks = roomTracks,
+                                        bucketATracks = bucketATracks,
+                                        sourceContextTracks = bucketATracks,
+                                        bucketBTracks = bucketBTracks,
+                                        autoplayTracks = autoplayTracks,
+                                        isShuffled = pq.isShuffled,
+                                        isPlayingAutoplay = pq.isPlayingAutoplay,
+                                        contextTitle = pq.contextTitle,
+                                        contextId = pq.contextId,
+                                        contextType = pq.contextType,
+                                        contextIdx = contextIdx,
+                                        activeIndex = activeIndex,
+                                        restoreProgressMs = progressMs
+                                    )
+                                    saveLocalPlaybackSnapshot(progressMs, localEntity.updated_at)
+                                    Log.i("PlaybackSync", "restoreSession: Authoritative Room session restored (${activeTrack.song.title}, updatedAt=${localEntity.updated_at})")
                                 }
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.w("PlaybackSync", "restoreSession: Remote restore skipped/failed: ${e.message}")
+                    }
+
+                    is ReconcilePlaybackDecision.UseRemote -> {
+                        val stateRow = decision.remoteRow
+                        val activeSongId = stateRow.activeSongId
+                        if (currentUser != null && activeSongId != null && !_playerState.value.isPlaying) {
+                            val rawQueueString = try {
+                                stateRow.queueState?.let { q ->
+                                    try { q.jsonPrimitive.content } catch (_: Exception) { q.toString() }
+                                }
+                            } catch (_: Exception) { null }
+
+                            val pq = parseQueueJson(rawQueueString)
+                            val allIds = (pq.contextIds + pq.priorityIds + pq.autoplayIds + activeSongId).filter { it.isNotBlank() }.distinct()
+
+                            if (allIds.isNotEmpty()) {
+                                var remoteTracks = resolveTracksRemotely(allIds)
+                                if (remoteTracks.size < allIds.size) {
+                                    val missingIds = allIds - remoteTracks.map { it.song.id }.toSet()
+                                    val localFallback = resolveTracksLocally(missingIds, db)
+                                    remoteTracks = (remoteTracks + localFallback).distinctBy { it.song.id }
+                                }
+
+                                isQueueResolutionIncomplete = remoteTracks.size < allIds.size
+
+                                val trackMap = remoteTracks.associateBy { it.song.id }
+                                val bucketATracks = pq.contextIds.mapNotNull { trackMap[it] }
+                                val bucketBTracks = pq.priorityIds.mapNotNull { trackMap[it] }
+                                val autoplayTracks = pq.autoplayIds.mapNotNull { trackMap[it] }
+                                val activeTrack = trackMap[activeSongId] ?: bucketATracks.firstOrNull() ?: remoteTracks.firstOrNull()
+
+                                if (activeTrack != null) {
+                                    val allTracks = (bucketATracks + bucketBTracks + autoplayTracks + activeTrack).distinctBy { it.song.id }
+                                    val activeIndex = allTracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
+                                    val contextIdx = bucketATracks.indexOfFirst { it.song.id == activeTrack.song.id }.coerceAtLeast(0)
+                                    val progressMs = stateRow.progressMs?.toLong() ?: 0L
+
+                                    cacheTracksInRoom(allTracks, db)
+
+                                    applyRestoredSession(
+                                        activeTrack = activeTrack,
+                                        allTracks = allTracks,
+                                        bucketATracks = bucketATracks,
+                                        sourceContextTracks = bucketATracks,
+                                        bucketBTracks = bucketBTracks,
+                                        autoplayTracks = autoplayTracks,
+                                        isShuffled = pq.isShuffled,
+                                        isPlayingAutoplay = pq.isPlayingAutoplay,
+                                        contextTitle = pq.contextTitle,
+                                        contextId = pq.contextId,
+                                        contextType = pq.contextType,
+                                        contextIdx = contextIdx,
+                                        activeIndex = activeIndex,
+                                        restoreProgressMs = progressMs
+                                    )
+
+                                    val effectiveUpdatedAt = stateRow.updatedAt?.takeIf { it.isNotBlank() } ?: java.time.Instant.now().toString()
+                                    db.playbackStateDao().savePlaybackState(
+                                        PlaybackStateEntity(
+                                            user_id = currentUser.id,
+                                            active_song_id = activeSongId,
+                                            is_playing = stateRow.isPlaying,
+                                            progress_ms = stateRow.progressMs,
+                                            queue_state = rawQueueString ?: "",
+                                            updated_at = effectiveUpdatedAt,
+                                            sync_status = SyncStatus.SYNCED
+                                        )
+                                    )
+                                    db.playbackStateDao().deleteOtherUsersPlaybackState(currentUser.id)
+                                    saveLocalPlaybackSnapshot(progressMs, effectiveUpdatedAt)
+                                    Log.i("PlaybackSync", "restoreSession: Remote session applied (LWW) and saved to Room (${allTracks.size} tracks)")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1347,6 +1407,9 @@ object AudioPlayerManager {
             }
             val activeIndex = if (isShuffled) 0 else newStartIndex
 
+            queueSessionVersion++
+            lastAutoplayAttemptKey = null
+
             _playerState.value = PlayerState(
                 currentTrack = startTrack,
                 isPlaying = true,
@@ -1366,6 +1429,7 @@ object AudioPlayerManager {
             )
 
             playTrackInternal(startTrack)
+            checkAndTriggerAutoplay()
             schedulePlaybackStateSync(immediate = true)
 
             // Persist all queued track metadata into Room so offline launch restores full queue reliably
@@ -1488,13 +1552,32 @@ object AudioPlayerManager {
 
     fun getNextTrack(): AudioTrack? {
         val state = _playerState.value
+        val isOnline = NetworkMonitor.isCurrentlyOnline()
 
         // 1. Priority queue (Bucket B)
         if (state.bucketB.isNotEmpty()) {
             return state.bucketB.first()
         }
 
-        // 2. Base context queue (Bucket A)
+        // 2. Currently playing AI Autoplay (Bucket C)
+        if (state.isPlayingAutoplay && isOnline) {
+            if (state.autoplay.isNotEmpty()) {
+                val currentIdx = if (state.currentTrack != null) {
+                    state.autoplay.indexOfFirst { it.song.id == state.currentTrack.song.id }
+                } else -1
+
+                val nextIdx = currentIdx + 1
+                if (nextIdx in state.autoplay.indices) {
+                    return state.autoplay[nextIdx]
+                }
+            }
+            if (state.repeatMode == RepeatMode.ALL && state.bucketA.isNotEmpty()) {
+                return state.bucketA.first()
+            }
+            return null
+        }
+
+        // 3. Base context queue (Bucket A)
         if (state.bucketA.isNotEmpty()) {
             val currentIdx = if (state.currentTrack != null) {
                 state.bucketA.indexOfFirst { it.song.id == state.currentTrack.song.id }
@@ -1503,21 +1586,14 @@ object AudioPlayerManager {
             val nextIdx = currentIdx + 1
             if (nextIdx in state.bucketA.indices) {
                 return state.bucketA[nextIdx]
-            } else if (state.repeatMode == RepeatMode.ALL && state.bucketA.isNotEmpty()) {
+            } else if (state.repeatMode == RepeatMode.ALL) {
                 return state.bucketA.first()
             }
         }
 
-        // 3. Autoplay queue
-        if (state.autoplay.isNotEmpty()) {
-            val currentIdx = if (state.currentTrack != null) {
-                state.autoplay.indexOfFirst { it.song.id == state.currentTrack.song.id }
-            } else -1
-
-            val nextIdx = currentIdx + 1
-            if (nextIdx in state.autoplay.indices) {
-                return state.autoplay[nextIdx]
-            }
+        // 4. Transition from end of Context into AI Autoplay queue (Bucket C)
+        if (isOnline && state.autoplay.isNotEmpty()) {
+            return state.autoplay.first()
         }
 
         return null
@@ -1674,6 +1750,7 @@ object AudioPlayerManager {
 
         // Start tracking active listening duration for this new song
         trackedSongId = track.song.id
+        trackedHistoryEventId = java.util.UUID.randomUUID().toString()
         trackedSongDurationSeconds = track.song.durationSeconds ?: 0L
         trackedContextType = _playerState.value.activeContextType
         accumulatedListeningSeconds = 0.0
@@ -1753,6 +1830,7 @@ object AudioPlayerManager {
 
     fun skipToNext() {
         val state = _playerState.value
+        val isOnline = NetworkMonitor.isCurrentlyOnline()
 
         // 1. Priority Queue (Bucket B) - drained first
         if (state.bucketB.isNotEmpty()) {
@@ -1767,11 +1845,53 @@ object AudioPlayerManager {
                 isPlaying = true
             )
             playTrackInternal(nextPriorityTrack)
+            checkAndTriggerAutoplay()
             schedulePlaybackStateSync(immediate = true)
             return
         }
 
-        // 2. Base Context Queue (Bucket A)
+        // 2. Currently playing AI Autoplay (Bucket C)
+        if (state.isPlayingAutoplay && isOnline) {
+            if (state.autoplay.isNotEmpty()) {
+                val currentIdx = if (state.currentTrack != null) {
+                    state.autoplay.indexOfFirst { it.song.id == state.currentTrack.song.id }
+                } else -1
+
+                val nextIdx = currentIdx + 1
+                if (nextIdx in state.autoplay.indices) {
+                    val nextTrack = state.autoplay[nextIdx]
+                    _playerState.value = state.copy(
+                        currentTrack = nextTrack,
+                        isPlayingPriority = false,
+                        isPlayingAutoplay = true,
+                        isPlaying = true
+                    )
+                    playTrackInternal(nextTrack)
+                    checkAndTriggerAutoplay()
+                    schedulePlaybackStateSync(immediate = true)
+                    return
+                }
+            }
+
+            if (state.repeatMode == RepeatMode.ALL && state.bucketA.isNotEmpty()) {
+                val firstTrack = state.bucketA.first()
+                _playerState.value = state.copy(
+                    currentTrack = firstTrack,
+                    contextIndex = 0,
+                    lastActiveContextTrack = firstTrack,
+                    isPlayingPriority = false,
+                    isPlayingAutoplay = false,
+                    isPlaying = true
+                )
+                playTrackInternal(firstTrack)
+                checkAndTriggerAutoplay()
+                schedulePlaybackStateSync(immediate = true)
+                return
+            }
+            return
+        }
+
+        // 3. Base Context Queue (Bucket A)
         if (state.bucketA.isNotEmpty()) {
             val currentIdx = if (state.currentTrack != null) {
                 state.bucketA.indexOfFirst { it.song.id == state.currentTrack.song.id }
@@ -1789,9 +1909,10 @@ object AudioPlayerManager {
                     isPlaying = true
                 )
                 playTrackInternal(nextTrack)
+                checkAndTriggerAutoplay()
                 schedulePlaybackStateSync(immediate = true)
                 return
-            } else if (state.repeatMode == RepeatMode.ALL && state.bucketA.isNotEmpty()) {
+            } else if (state.repeatMode == RepeatMode.ALL) {
                 val firstTrack = state.bucketA.first()
                 _playerState.value = state.copy(
                     currentTrack = firstTrack,
@@ -1802,30 +1923,24 @@ object AudioPlayerManager {
                     isPlaying = true
                 )
                 playTrackInternal(firstTrack)
+                checkAndTriggerAutoplay()
                 schedulePlaybackStateSync(immediate = true)
                 return
             }
         }
 
-        // 3. Autoplay Queue (Bucket C)
-        if (state.autoplay.isNotEmpty()) {
-            val currentIdx = if (state.currentTrack != null) {
-                state.autoplay.indexOfFirst { it.song.id == state.currentTrack.song.id }
-            } else -1
-
-            val nextIdx = currentIdx + 1
-            if (nextIdx in state.autoplay.indices) {
-                val nextTrack = state.autoplay[nextIdx]
-                _playerState.value = state.copy(
-                    currentTrack = nextTrack,
-                    isPlayingPriority = false,
-                    isPlayingAutoplay = true,
-                    isPlaying = true
-                )
-                playTrackInternal(nextTrack)
-                schedulePlaybackStateSync(immediate = true)
-                return
-            }
+        // 4. Transition from end of Context into AI Autoplay Queue (Bucket C)
+        if (isOnline && state.autoplay.isNotEmpty()) {
+            val nextTrack = state.autoplay.first()
+            _playerState.value = state.copy(
+                currentTrack = nextTrack,
+                isPlayingPriority = false,
+                isPlayingAutoplay = true,
+                isPlaying = true
+            )
+            playTrackInternal(nextTrack)
+            checkAndTriggerAutoplay()
+            schedulePlaybackStateSync(immediate = true)
         }
     }
 
@@ -1839,14 +1954,53 @@ object AudioPlayerManager {
         }
 
         if (state.isPlayingPriority && state.lastActiveContextTrack != null) {
+            val wasAutoplayTrack = state.autoplay.any { it.song.id == state.lastActiveContextTrack.song.id } &&
+                state.bucketA.none { it.song.id == state.lastActiveContextTrack.song.id }
             _playerState.value = state.copy(
                 currentTrack = state.lastActiveContextTrack,
                 isPlayingPriority = false,
+                isPlayingAutoplay = wasAutoplayTrack,
                 isPlaying = true
             )
             playTrackInternal(state.lastActiveContextTrack)
             schedulePlaybackStateSync(immediate = true)
             return
+        }
+
+        if (state.isPlayingAutoplay && state.autoplay.isNotEmpty()) {
+            val currentIdx = if (state.currentTrack != null) {
+                state.autoplay.indexOfFirst { it.song.id == state.currentTrack.song.id }
+            } else -1
+
+            if (currentIdx > 0) {
+                val prevTrack = state.autoplay[currentIdx - 1]
+                _playerState.value = state.copy(
+                    currentTrack = prevTrack,
+                    isPlayingPriority = false,
+                    isPlayingAutoplay = true,
+                    isPlaying = true
+                )
+                playTrackInternal(prevTrack)
+                schedulePlaybackStateSync(immediate = true)
+                return
+            } else if (state.bucketA.isNotEmpty()) {
+                val lastContextIdx = state.bucketA.lastIndex
+                val prevTrack = state.bucketA[lastContextIdx]
+                _playerState.value = state.copy(
+                    currentTrack = prevTrack,
+                    contextIndex = lastContextIdx,
+                    lastActiveContextTrack = prevTrack,
+                    isPlayingPriority = false,
+                    isPlayingAutoplay = false,
+                    isPlaying = true
+                )
+                playTrackInternal(prevTrack)
+                schedulePlaybackStateSync(immediate = true)
+                return
+            } else {
+                seekTo(0L)
+                return
+            }
         }
 
         if (state.bucketA.isNotEmpty()) {
@@ -1873,6 +2027,7 @@ object AudioPlayerManager {
 
     fun toggleShuffle() {
         val state = _playerState.value
+        if (state.isPlayingAutoplay) return
         val newShuffled = !state.isShuffled
 
         if (!newShuffled) {
@@ -1941,12 +2096,14 @@ object AudioPlayerManager {
     fun setBucketA(tracks: List<AudioTrack>) {
         _playerState.value = _playerState.value.copy(bucketA = tracks)
         preloadNextTrack()
+        checkAndTriggerAutoplay()
         schedulePlaybackStateSync()
     }
 
     fun setAutoplay(tracks: List<AudioTrack>) {
         _playerState.value = _playerState.value.copy(autoplay = tracks)
         preloadNextTrack()
+        checkAndTriggerAutoplay()
         schedulePlaybackStateSync()
     }
 
@@ -1980,6 +2137,7 @@ object AudioPlayerManager {
                 isPlaying = true
             )
             playTrackInternal(track)
+            checkAndTriggerAutoplay()
             schedulePlaybackStateSync(immediate = true)
         }
     }
@@ -1998,6 +2156,7 @@ object AudioPlayerManager {
                 isPlaying = true
             )
             playTrackInternal(track)
+            checkAndTriggerAutoplay()
             schedulePlaybackStateSync(immediate = true)
         }
     }
@@ -2009,11 +2168,13 @@ object AudioPlayerManager {
             val track = state.autoplay[index]
             _playerState.value = state.copy(
                 currentTrack = track,
+                lastActiveContextTrack = track,
                 isPlayingPriority = false,
                 isPlayingAutoplay = true,
                 isPlaying = true
             )
             playTrackInternal(track)
+            checkAndTriggerAutoplay()
             schedulePlaybackStateSync(immediate = true)
         }
     }
@@ -2021,6 +2182,7 @@ object AudioPlayerManager {
     fun removeFromPriorityBucket(trackId: String) {
         val list = _playerState.value.bucketB.filter { it.song.id != trackId }
         _playerState.value = _playerState.value.copy(bucketB = list)
+        preloadNextTrack()
         schedulePlaybackStateSync()
     }
 
@@ -2037,6 +2199,8 @@ object AudioPlayerManager {
             queue = list,
             queueIndex = newIndex
         )
+        preloadNextTrack()
+        checkAndTriggerAutoplay()
         schedulePlaybackStateSync()
     }
 
@@ -2215,7 +2379,84 @@ object AudioPlayerManager {
         val list = _playerState.value.autoplay.filter { it.song.id != trackId }
         _playerState.value = _playerState.value.copy(autoplay = list)
         preloadNextTrack()
+        checkAndTriggerAutoplay()
         schedulePlaybackStateSync()
+    }
+
+    private fun purgeAutoplayIfOffline() {
+        val state = _playerState.value
+        if (state.autoplay.isEmpty() && !state.isPlayingAutoplay) return
+        lastAutoplayAttemptKey = null
+        if (state.isPlayingAutoplay) {
+            mediaController?.pause()
+            _playerState.value = state.copy(
+                autoplay = emptyList(),
+                isPlayingAutoplay = false,
+                isPlaying = false
+            )
+        } else {
+            _playerState.value = state.copy(autoplay = emptyList())
+        }
+        preloadNextTrack()
+        schedulePlaybackStateSync()
+    }
+
+    private fun checkAndTriggerAutoplay() {
+        if (!NetworkMonitor.isCurrentlyOnline()) return
+        val state = _playerState.value
+        if (state.bucketA.isEmpty() && state.autoplay.isEmpty()) return
+        if (isFetchingAutoplay) return
+
+        val currentTrackId = state.currentTrack?.song?.id ?: return
+        val itemsRemaining = if (state.isPlayingAutoplay) {
+            val idx = state.autoplay.indexOfFirst { it.song.id == currentTrackId }
+            if (idx != -1) state.autoplay.size - idx - 1 else 0
+        } else {
+            val idx = state.bucketA.indexOfFirst { it.song.id == currentTrackId }
+            val contextRemaining = if (idx != -1) state.bucketA.size - idx - 1 else 0
+            contextRemaining + state.autoplay.size
+        }
+
+        if (itemsRemaining > 3) return
+
+        val attemptKey = "$currentTrackId|${state.bucketA.size}|${state.autoplay.size}|${state.isPlayingAutoplay}"
+        if (attemptKey == lastAutoplayAttemptKey) return
+        lastAutoplayAttemptKey = attemptKey
+
+        val expectedVersion = queueSessionVersion
+        val snapshotBucketA = state.bucketA
+        val snapshotAutoplay = state.autoplay
+        isFetchingAutoplay = true
+
+        scope.launch {
+            try {
+                val recommended = AutoplayManager.generateRecommendations(
+                    bucketA = snapshotBucketA,
+                    autoplay = snapshotAutoplay
+                )
+                if (queueSessionVersion != expectedVersion) return@launch
+                if (!NetworkMonitor.isCurrentlyOnline()) return@launch
+                if (recommended.isEmpty()) return@launch
+
+                val curState = _playerState.value
+                val existingIds = (curState.bucketA + curState.autoplay).map { it.song.id }.toSet()
+                val uniqueNew = recommended.filter { !existingIds.contains(it.song.id) }
+                if (uniqueNew.isEmpty()) return@launch
+
+                _playerState.value = curState.copy(
+                    autoplay = curState.autoplay + uniqueNew
+                )
+                applicationContext?.let { ctx ->
+                    scope.launch(Dispatchers.IO) {
+                        cacheTracksInRoom(uniqueNew, MuseBuzzDatabase.getInstance(ctx))
+                    }
+                }
+                preloadNextTrack()
+                schedulePlaybackStateSync()
+            } finally {
+                isFetchingAutoplay = false
+            }
+        }
     }
 
     fun togglePlayPause() {
@@ -2256,15 +2497,25 @@ object AudioPlayerManager {
             stopProgressTracker()
             syncJob?.cancel()
             isQueueResolutionIncomplete = false
+            trackedSongId = null
+            trackedHistoryEventId = null
+            trackedSongDurationSeconds = 0L
+            trackedContextType = null
+            activeListeningStartTimeMs = null
+            accumulatedListeningSeconds = 0.0
             mediaController?.let { ctrl ->
                 ctrl.stop()
                 ctrl.clearMediaItems()
             }
             _playerState.value = PlayerState()
-            applicationContext?.getSharedPreferences("playback_snapshot_pref", Context.MODE_PRIVATE)
-                ?.edit()
-                ?.clear()
-                ?.apply()
+            applicationContext?.let { ctx ->
+                ctx.getSharedPreferences("playback_snapshot_pref", Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+                PlaybackOutboxStore.clearAll(ctx)
+                PlaybackSyncWorker.cancel(ctx)
+            }
             Log.i("AudioPlayerManager", "Playback stopped and session reset on logout")
         } catch (e: Exception) {
             Log.w("AudioPlayerManager", "Error resetting playback on logout: ${e.message}")
@@ -2282,12 +2533,65 @@ object AudioPlayerManager {
                         durationMs = controller.duration.coerceAtLeast(0L)
                     )
                     tickCount++
+                    if (tickCount % 4 == 0) {
+                        checkpointActivePlaybackToDisk()
+                    }
                     if (tickCount % 40 == 0) {
                         schedulePlaybackStateSync(immediate = false)
                     }
                 }
                 delay(500)
             }
+        }
+    }
+
+    /**
+     * Lightweight ~2ms local checkpoint every 2s while playing (zero network calls).
+     * Guarantees OEMs that SIGKILL the process immediately on Recents swipe (e.g., ColorOS/MIUI)
+     * never lose more than ~2s of playback progress or active listening history.
+     */
+    private fun checkpointActivePlaybackToDisk() {
+        if (isRestoringSession || isQueueResolutionIncomplete) return
+        val ctx = applicationContext ?: return
+        val state = _playerState.value
+        val activeSongId = state.currentTrack?.song?.id?.takeIf { it.isNotBlank() } ?: return
+        val pos = (mediaController?.currentPosition?.coerceAtLeast(0L) ?: state.currentPositionMs).coerceAtLeast(0L)
+        val nowIso = java.time.Instant.now().toString()
+
+        saveLocalPlaybackSnapshot(pos, nowIso)
+
+        val userId = resolveLocalOrAuthUserId(ctx)
+        val queueJsonStr = buildQueueStateElement(state, activeSongId).toString()
+        PlaybackOutboxStore.commitPendingPlayback(
+            ctx,
+            PlaybackOutboxStore.PendingPlaybackEntry(
+                ownerUserId = userId,
+                activeSongId = activeSongId,
+                isPlaying = false,
+                progressMs = pos.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                queueStateJson = queueJsonStr,
+                updatedAtIso = nowIso
+            )
+        )
+
+        val songId = trackedSongId
+        val historyId = trackedHistoryEventId
+        val elapsedSec = accumulatedListeningSeconds + (activeListeningStartTimeMs?.let { (System.currentTimeMillis() - it) / 1000.0 } ?: 0.0)
+        if (songId != null && historyId != null && elapsedSec >= 5.0) {
+            val isCompleted = trackedSongDurationSeconds > 0 && elapsedSec >= (trackedSongDurationSeconds * 0.9)
+            PlaybackOutboxStore.appendPendingHistory(
+                ctx,
+                PlaybackOutboxStore.PendingHistoryEntry(
+                    id = historyId,
+                    ownerUserId = userId,
+                    songId = songId,
+                    contextType = trackedContextType,
+                    playedAt = nowIso,
+                    durationListened = elapsedSec.toInt(),
+                    skipped = elapsedSec < 30.0,
+                    completed = isCompleted
+                )
+            )
         }
     }
 
@@ -2308,159 +2612,56 @@ object AudioPlayerManager {
             )
         }
 
-        // Instant local snapshot persisted immediately to flash storage on every state change
-        saveLocalPlaybackSnapshot(pos)
+        // Stamp ONE canonical timestamp for this state update (shared across snapshot, Room, and Supabase)
+        val updatedAtIso = java.time.Instant.now().toString()
+        saveLocalPlaybackSnapshot(pos, updatedAtIso)
 
         syncJob?.cancel()
         syncJob = scope.launch(Dispatchers.IO) {
             if (!immediate) {
                 delay(500)
             }
-            syncPlaybackStateToSupabase()
+            syncPlaybackStateToSupabase(updatedAtIso)
         }
     }
 
-    private suspend fun syncPlaybackStateToSupabase() {
+    private suspend fun syncPlaybackStateToSupabase(updatedAtIso: String = java.time.Instant.now().toString()) {
         if (isQueueResolutionIncomplete) {
             Log.w("PlaybackSync", "Skipping syncPlaybackStateToSupabase because offline queue resolution was incomplete")
             return
         }
+        val ctx = applicationContext ?: return
+        val state = _playerState.value
+        val activeSongId = state.currentTrack?.song?.id ?: run {
+            Log.w("PlaybackSync", "No active track to sync (state.currentTrack is null)")
+            return
+        }
+
         try {
-            Log.i("PlaybackSync", "syncPlaybackStateToSupabase START")
-            val state = _playerState.value
-            val activeSongId = state.currentTrack?.song?.id ?: run {
-                Log.w("PlaybackSync", "No active track to sync (state.currentTrack is null)")
-                return
-            }
-
-            val currentUser = Supabase.client.auth.currentUserOrNull()
-            val localUserId = currentUser?.id
-                ?: Supabase.client.auth.currentSessionOrNull()?.user?.id
-                ?: applicationContext?.let { LocalStorageManager.getActiveLocalUserId(it) }
-                ?: "local_user"
-
-            val sourceIds = (state.sourceContextTracks.ifEmpty { state.bucketA })
-                .map { it.song.id }
-                .filter { it.isNotBlank() }
-
-            val shuffledIds = if (state.isShuffled) {
-                state.bucketA.map { it.song.id }.filter { it.isNotBlank() }
-            } else {
-                emptyList()
-            }
-
-            val priorityItems = state.bucketB.map { PriorityQueueItem(id = it.song.id) }.filter { it.id.isNotBlank() }
-            val autoplayIds = state.autoplay.map { it.song.id }.filter { it.isNotBlank() }
-
-            val contextInfo = if (!state.activeContextTitle.isNullOrBlank()) {
-                ContextInfo(
-                    id = state.activeContextId,
-                    type = state.activeContextType,
-                    title = state.activeContextTitle
-                )
-            } else null
-
-            val queueStateObj = QueueStateJson(
-                ids = sourceIds,
-                priority = priorityItems,
-                autoplay = autoplayIds,
-                isShuffled = state.isShuffled,
-                shuffledOrder = shuffledIds,
-                isPlayingPriority = state.isPlayingPriority,
-                isPlayingAutoplay = state.isPlayingAutoplay,
-                lastActiveId = state.lastActiveContextTrack?.song?.id ?: activeSongId,
-                context = contextInfo
-            )
-
-            val queueStateElement = json.encodeToJsonElement(queueStateObj)
+            val queueStateElement = buildQueueStateElement(state, activeSongId)
             val currentMs = state.currentPositionMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-            val nowIso = java.time.Instant.now().toString()
-
-            // 1. Always persist to Room locally first (offline-safe)
-            applicationContext?.let { ctx ->
-                try {
-                    val db = MuseBuzzDatabase.getInstance(ctx)
-                    db.playbackStateDao().savePlaybackState(
-                        PlaybackStateEntity(
-                            user_id = localUserId,
-                            active_song_id = activeSongId,
-                            is_playing = state.isPlaying,
-                            progress_ms = currentMs,
-                            queue_state = queueStateElement.toString(),
-                            updated_at = nowIso
-                        )
-                    )
-                } catch (e: Exception) {
-                    Log.w("PlaybackSync", "Failed saving playback state to local Room: ${e.message}")
-                }
+            val contextCanonicalId = if (!state.activeContextId.isNullOrBlank() && !state.activeContextType.isNullOrBlank()) {
+                "${state.activeContextType}:${state.activeContextId}"
+            } else null
+            val repeatStr = when (state.repeatMode) {
+                RepeatMode.OFF -> "off"
+                RepeatMode.ALL -> "context"
+                RepeatMode.ONE -> "one"
             }
 
-            // 2. If online and authenticated, sync to Supabase using live authenticated user ID only
-            if (NetworkMonitor.isCurrentlyOnline() && currentUser != null) {
-                val payload = PlaybackStateRow(
-                    userId = currentUser.id,
-                    activeSongId = activeSongId,
-                    isPlaying = state.isPlaying,
-                    progressMs = currentMs,
-                    queueState = queueStateElement,
-                    updatedAt = nowIso
-                )
-                Log.i("PlaybackSync", "Upserting playback_state: user=${currentUser.id}, song=$activeSongId, progressMs=$currentMs, isPlaying=${state.isPlaying}, isShuffled=${state.isShuffled}")
-                Supabase.client.from("playback_state").upsert(payload) {
-                    onConflict = "user_id"
-                }
-                Log.i("PlaybackSync", "SUCCESS: synced playback_state to Supabase for song $activeSongId (progressMs=$currentMs)")
-            } else {
-                Log.i("PlaybackSync", "Device offline or session unauthenticated: playback state persisted to Room only")
-            }
-
-            // Also persist context shuffle & repeat settings to user_context_settings if context is active
-            if (!state.activeContextId.isNullOrBlank() && !state.activeContextType.isNullOrBlank()) {
-                val contextCanonicalId = "${state.activeContextType}:${state.activeContextId}"
-                val repeatStr = when (state.repeatMode) {
-                    RepeatMode.OFF -> "off"
-                    RepeatMode.ALL -> "context"
-                    RepeatMode.ONE -> "one"
-                }
-
-                // Save to Room
-                applicationContext?.let { ctx ->
-                    try {
-                        MuseBuzzDatabase.getInstance(ctx).userContextSettingsDao().saveContextSetting(
-                            UserContextSettingEntity(
-                                user_id = localUserId,
-                                context_id = contextCanonicalId,
-                                shuffle_mode = state.isShuffled,
-                                repeat_mode = repeatStr,
-                                updated_at = nowIso,
-                                sync_status = if (NetworkMonitor.isCurrentlyOnline() && currentUser != null) SyncStatus.SYNCED else SyncStatus.PENDING_UPDATE
-                            )
-                        )
-                    } catch (e: Exception) {
-                        Log.w("PlaybackSync", "Failed saving context setting to local Room: ${e.message}")
-                    }
-                }
-
-                if (NetworkMonitor.isCurrentlyOnline() && currentUser != null) {
-                    try {
-                        val contextSetting = UserContextSetting(
-                            userId = currentUser.id,
-                            contextId = contextCanonicalId,
-                            shuffleMode = state.isShuffled,
-                            repeatMode = repeatStr,
-                            updatedAt = nowIso
-                        )
-                        Supabase.client.from("user_context_settings").upsert(contextSetting) {
-                            onConflict = "user_id,context_id"
-                        }
-                        Log.i("PlaybackSync", "SUCCESS: synced user_context_settings for $contextCanonicalId: shuffle=${state.isShuffled}, repeat=$repeatStr")
-                    } catch (e: Exception) {
-                        Log.e("PlaybackSync", "Failed to sync user_context_settings: ${e.message}", e)
-                    }
-                }
-            }
+            SyncManager.saveAndSyncPlaybackState(
+                context = ctx,
+                activeSongId = activeSongId,
+                isPlaying = state.isPlaying,
+                progressMs = currentMs,
+                queueStateElement = queueStateElement,
+                updatedAtIso = updatedAtIso,
+                contextCanonicalId = contextCanonicalId,
+                isShuffled = state.isShuffled,
+                repeatStr = repeatStr
+            )
         } catch (e: Exception) {
-            Log.e("PlaybackSync", "CRITICAL ERROR syncing playback state to Supabase: ${e.message}", e)
+            Log.e("PlaybackSync", "CRITICAL ERROR syncing playback state via SyncManager: ${e.message}", e)
         }
     }
 }

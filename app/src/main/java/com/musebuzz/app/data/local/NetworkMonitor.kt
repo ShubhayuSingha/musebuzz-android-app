@@ -27,6 +27,8 @@ object NetworkMonitor {
 
     private var connectivityManager: ConnectivityManager? = null
     private var appContext: Context? = null
+    @Volatile
+    private var isInitialized = false
 
     fun isCellularDownloadsAllowed(context: Context? = appContext): Boolean {
         val ctx = context ?: appContext ?: return false
@@ -72,6 +74,11 @@ object NetworkMonitor {
     }
 
     fun init(context: Context) {
+        if (isInitialized) return
+        synchronized(this) {
+            if (isInitialized) return
+            isInitialized = true
+        }
         val app = context.applicationContext
         appContext = app
         try {

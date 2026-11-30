@@ -51,6 +51,8 @@ fun InlineQueueView(
     val bucketB = playerState.bucketB
     val bucketA = playerState.bucketA
     val autoplay = playerState.autoplay
+    val isPlayingAutoplay = playerState.isPlayingAutoplay
+    val isOnline by com.musebuzz.app.data.local.NetworkMonitor.isOnline.collectAsState()
     val contextTitle = playerState.activeContextTitle ?: "Queue"
 
     val fallbackAsset = "file:///android_asset/album_placeholder.svg"
@@ -65,11 +67,24 @@ fun InlineQueueView(
         else bucketA.indexOfFirst { it.song.id == currentTrack.song.id }
     }
 
-    val upcomingContext = remember(bucketA, activeIndexInBucketA, currentTrack) {
-        if (activeIndexInBucketA != -1) {
+    val upcomingContext = remember(bucketA, activeIndexInBucketA, currentTrack, isPlayingAutoplay) {
+        if (isPlayingAutoplay || currentTrack == null) {
+            emptyList()
+        } else if (activeIndexInBucketA != -1) {
             bucketA.drop(activeIndexInBucketA + 1)
         } else {
-            bucketA.filter { it.song.id != currentTrack?.song?.id }
+            bucketA.filter { it.song.id != currentTrack.song.id }
+        }
+    }
+
+    val upcomingAutoplay = remember(autoplay, currentTrack, isPlayingAutoplay, isOnline) {
+        if (!isOnline) {
+            emptyList()
+        } else if (isPlayingAutoplay && currentTrack != null) {
+            val activeAutoIdx = autoplay.indexOfFirst { it.song.id == currentTrack.song.id }
+            if (activeAutoIdx != -1) autoplay.drop(activeAutoIdx + 1) else autoplay
+        } else {
+            autoplay.filter { it.song.id != currentTrack?.song?.id }
         }
     }
 
@@ -136,10 +151,10 @@ fun InlineQueueView(
         }
     }
 
-    LaunchedEffect(autoplay, isAnyDragging) {
+    LaunchedEffect(upcomingAutoplay, isAnyDragging) {
         if (!isAnyDragging) {
             autoplayTracks.clear()
-            autoplayTracks.addAll(autoplay)
+            autoplayTracks.addAll(upcomingAutoplay)
         }
     }
 
@@ -460,7 +475,7 @@ fun InlineQueueView(
             if (autoplayTracks.isNotEmpty()) {
                 item(key = "header_autoplay") {
                     Text(
-                        text = "RECOMMENDED NEXT (AI)",
+                        text = "RECOMMENDED NEXT",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = Color(0xFF06B6D4),
                         letterSpacing = 1.sp,

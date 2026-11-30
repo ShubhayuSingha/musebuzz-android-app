@@ -41,11 +41,13 @@ fun QueueSheet(
     val bucketB = playerState.bucketB
     val bucketA = playerState.bucketA
     val autoplay = playerState.autoplay
+    val isPlayingAutoplay = playerState.isPlayingAutoplay
+    val isOnline by com.musebuzz.app.data.local.NetworkMonitor.isOnline.collectAsState()
     val contextTitle = playerState.activeContextTitle ?: "Queue"
 
     // SLICE ONLY UPCOMING TRACKS AFTER CURRENT SONG IN BUCKET A!
-    val upcomingContextTracks = remember(bucketA, currentTrack) {
-        if (currentTrack == null) bucketA
+    val upcomingContextTracks = remember(bucketA, currentTrack, isPlayingAutoplay) {
+        if (isPlayingAutoplay || currentTrack == null) emptyList()
         else {
             val activeIndex = bucketA.indexOfFirst { it.song.id == currentTrack.song.id }
             if (activeIndex != -1) {
@@ -53,6 +55,16 @@ fun QueueSheet(
             } else {
                 bucketA.filter { it.song.id != currentTrack.song.id }
             }
+        }
+    }
+
+    val upcomingAutoplayTracks = remember(autoplay, currentTrack, isPlayingAutoplay, isOnline) {
+        if (!isOnline) emptyList()
+        else if (isPlayingAutoplay && currentTrack != null) {
+            val activeAutoIdx = autoplay.indexOfFirst { it.song.id == currentTrack.song.id }
+            if (activeAutoIdx != -1) autoplay.drop(activeAutoIdx + 1) else autoplay
+        } else {
+            autoplay.filter { it.song.id != currentTrack?.song?.id }
         }
     }
 
@@ -320,10 +332,10 @@ fun QueueSheet(
                 }
 
                 // --- SECTION 4: BUCKET C (AI AUTOPLAY QUEUE) ---
-                if (autoplay.isNotEmpty()) {
+                if (upcomingAutoplayTracks.isNotEmpty()) {
                     item {
                         Text(
-                            text = "Recommended Next (AI Autoplay)",
+                            text = "Recommended Next",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = Color(0xFF06B6D4),
                             modifier = Modifier.padding(vertical = 8.dp)
@@ -332,7 +344,7 @@ fun QueueSheet(
 
                     val fallbackAsset = "file:///android_asset/album_placeholder.svg"
 
-                    itemsIndexed(autoplay) { _, track ->
+                    itemsIndexed(upcomingAutoplayTracks) { _, track ->
                         val imageSource = if (!track.imageUrl.isNullOrBlank()) track.imageUrl else fallbackAsset
                         Row(
                             modifier = Modifier

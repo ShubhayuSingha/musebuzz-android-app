@@ -17,6 +17,8 @@ import com.musebuzz.app.data.Supabase
 import com.musebuzz.app.data.local.DownloadManager
 import com.musebuzz.app.data.local.LocalStorageManager
 import com.musebuzz.app.data.local.NetworkMonitor
+import com.musebuzz.app.data.local.PlaybackOutboxStore
+import com.musebuzz.app.data.local.PlaybackSyncWorker
 import com.musebuzz.app.data.local.SyncManager
 import com.musebuzz.app.player.AudioPlayerManager
 import com.musebuzz.app.ui.components.MusicLoader
@@ -86,14 +88,17 @@ class MainActivity : ComponentActivity() {
                         val savedUserId = LocalStorageManager.getActiveLocalUserId(this@MainActivity)
                         if (savedUserId != null && savedUserId != liveUser.id) {
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                PlaybackSyncWorker.cancel(this@MainActivity)
                                 AudioPlayerManager.resetPlaybackOnLogout()
                                 DownloadManager.resetOnLogout()
                                 com.musebuzz.app.data.local.MuseBuzzDatabase.getInstance(this@MainActivity).clearAllTables()
                                 LocalStorageManager.clearAllDownloads()
                                 LocalStorageManager.clearImageCache(this@MainActivity)
-                                getSharedPreferences("musebuzz_network_prefs", MODE_PRIVATE).edit().clear().apply()
-                                getSharedPreferences("musebuzz_player_ui", MODE_PRIVATE).edit().clear().apply()
-                                getSharedPreferences("playback_snapshot_pref", MODE_PRIVATE).edit().clear().apply()
+                                PlaybackOutboxStore.clearAll(this@MainActivity)
+                                getSharedPreferences("musebuzz_network_prefs", MODE_PRIVATE).edit().clear().commit()
+                                getSharedPreferences("musebuzz_player_ui", MODE_PRIVATE).edit().clear().commit()
+                                getSharedPreferences("playback_snapshot_pref", MODE_PRIVATE).edit().clear().commit()
+                                getSharedPreferences("musebuzz_lyrics_prefs", MODE_PRIVATE).edit().clear().commit()
                             }
                             hasTriggeredSessionRestore = false
                             hasTriggeredOnlineSync = false

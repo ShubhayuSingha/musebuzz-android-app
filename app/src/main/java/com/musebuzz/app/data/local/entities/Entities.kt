@@ -195,7 +195,8 @@ data class PlaybackStateEntity(
     val is_playing: Boolean? = null,
     val progress_ms: Int? = null,
     val queue_state: String? = null,
-    val updated_at: String
+    val updated_at: String,
+    val sync_status: Int = SyncStatus.SYNCED
 )
 
 @Entity(

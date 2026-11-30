@@ -154,31 +154,21 @@ class SearchViewModel : ViewModel() {
         // 2. Perform direct action
         when (item) {
             is SearchResultItem.SongItem -> {
-                val allSongsInResults = allRankedResults.filterIsInstance<SearchResultItem.SongItem>()
-                val allAudioTracks = allSongsInResults.map { s ->
-                    AudioTrack(
-                        song = s.song,
-                        artistName = s.artistName ?: "Unknown Artist",
-                        imageUrl = s.imageUrl,
-                        artistId = s.artistId,
-                        albumTitle = s.albumTitle
-                    )
-                }
-                val clickedIndex = allAudioTracks.indexOfFirst { it.song.id == item.id }.coerceAtLeast(0)
+                val track = AudioTrack(
+                    song = item.song,
+                    artistName = item.artistName ?: "Unknown Artist",
+                    imageUrl = item.imageUrl,
+                    artistId = item.artistId,
+                    albumTitle = item.albumTitle
+                )
 
                 AudioPlayerManager.playQueue(
-                    tracks = if (allAudioTracks.isNotEmpty()) allAudioTracks else listOf(
-                        AudioTrack(
-                            song = item.song,
-                            artistName = item.artistName ?: "Unknown Artist",
-                            imageUrl = item.imageUrl,
-                            artistId = item.artistId,
-                            albumTitle = item.albumTitle
-                        )
-                    ),
-                    startIndex = clickedIndex,
+                    tracks = listOf(track),
+                    startIndex = 0,
                     context = context,
-                    contextTitle = "Search"
+                    contextTitle = null,
+                    contextId = null,
+                    contextType = null
                 )
             }
             is SearchResultItem.AlbumItem -> {
@@ -269,7 +259,9 @@ class SearchViewModel : ViewModel() {
                                 tracks = listOf(track),
                                 startIndex = 0,
                                 context = context,
-                                contextTitle = "Search"
+                                contextTitle = null,
+                                contextId = null,
+                                contextType = null
                             )
                         }
                     } catch (_: Exception) {}

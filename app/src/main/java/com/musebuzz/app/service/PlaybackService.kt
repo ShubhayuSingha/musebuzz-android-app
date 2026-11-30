@@ -24,6 +24,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.musebuzz.app.data.local.ImageBucket
 import com.musebuzz.app.data.local.LocalStorageManager
+import com.musebuzz.app.data.local.PlaybackOutboxStore
 import com.musebuzz.app.player.AudioPlayerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -196,15 +197,19 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        handledTaskRemoval = false
         return mediaSession
     }
 
+    @Volatile
+    private var handledTaskRemoval = false
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i("PlaybackSync", "PlaybackService: onTaskRemoved called")
+        handledTaskRemoval = true
         try {
             val currentPos = mediaSession?.player?.currentPosition
-            AudioPlayerManager.saveLocalPlaybackSnapshot(currentPos)
-            AudioPlayerManager.flushFinalSessionSync(currentPos)
+            AudioPlayerManager.flushFinalSessionSync(currentPos, applicationContext)
             pauseAllPlayersAndStopSelf()
         } catch (e: Exception) {
             Log.w("PlaybackSync", "Error handling onTaskRemoved: ${e.message}")
@@ -215,9 +220,12 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         Log.i("PlaybackSync", "PlaybackService: onDestroy called")
         try {
-            val currentPos = mediaSession?.player?.currentPosition
-            AudioPlayerManager.saveLocalPlaybackSnapshot(currentPos)
-            AudioPlayerManager.flushFinalSessionSync(currentPos)
+            if (!handledTaskRemoval &&
+                (AudioPlayerManager.hasActiveSession() || PlaybackOutboxStore.hasPendingEntries(applicationContext))
+            ) {
+                val currentPos = mediaSession?.player?.currentPosition
+                AudioPlayerManager.flushFinalSessionSync(currentPos, applicationContext)
+            }
             mediaSession?.run {
                 player.release()
                 release()

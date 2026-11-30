@@ -83,6 +83,7 @@ fun FullPlayerSheet(
     val totalDurationSec = durationMs / 1000
 
     val isShuffle = playerState.isShuffled
+    val isPlayingAutoplay = playerState.isPlayingAutoplay
     val repeatMode = playerState.repeatMode
 
     val isLiked = song?.id != null && likedIds.contains(song.id)
@@ -471,9 +472,16 @@ fun FullPlayerSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { AudioPlayerManager.toggleShuffle() }) {
+                    IconButton(
+                        onClick = { AudioPlayerManager.toggleShuffle() },
+                        enabled = !isPlayingAutoplay
+                    ) {
                         SleekShuffleIcon(
-                            tint = if (isShuffle) Color(0xFFA855F7) else Color.Gray,
+                            tint = when {
+                                isPlayingAutoplay -> Color.Gray.copy(alpha = 0.35f)
+                                isShuffle -> Color(0xFFA855F7)
+                                else -> Color.Gray
+                            },
                             size = 20.dp
                         )
                     }

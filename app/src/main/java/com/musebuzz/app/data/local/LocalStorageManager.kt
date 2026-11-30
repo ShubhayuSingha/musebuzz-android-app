@@ -54,6 +54,8 @@ object LocalStorageManager {
     private const val KEY_ACTIVE_USER_ID = "active_local_user_id"
 
     private var appContext: Context? = null
+    @Volatile
+    private var isInitialized = false
     private var audioDirectory: File? = null
     private var imagesDirectory: File? = null
 
@@ -85,6 +87,11 @@ object LocalStorageManager {
     }
 
     fun init(context: Context) {
+        if (isInitialized) return
+        synchronized(this) {
+            if (isInitialized) return
+            isInitialized = true
+        }
         val app = context.applicationContext
         appContext = app
 

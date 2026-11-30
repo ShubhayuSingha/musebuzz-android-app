@@ -29,7 +29,7 @@ import com.musebuzz.app.data.local.entities.*
         DownloadQueueEntity::class,
         DownloadedCollectionEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -55,6 +55,12 @@ abstract class MuseBuzzDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: MuseBuzzDatabase? = null
 
+        val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE playback_state ADD COLUMN sync_status INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): MuseBuzzDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -62,6 +68,7 @@ abstract class MuseBuzzDatabase : RoomDatabase() {
                     MuseBuzzDatabase::class.java,
                     "musebuzz_local.db"
                 )
+                    .addMigrations(MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

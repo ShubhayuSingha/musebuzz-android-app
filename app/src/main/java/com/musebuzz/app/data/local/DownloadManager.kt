@@ -101,8 +101,15 @@ object DownloadManager {
 
     private val downloadMutex = Mutex()
     private val _activeSyncJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    @Volatile
+    private var isInitialized = false
 
     fun init(context: Context) {
+        if (isInitialized) return
+        synchronized(this) {
+            if (isInitialized) return
+            isInitialized = true
+        }
         appContext = context.applicationContext
         val db = MuseBuzzDatabase.getInstance(context)
         database = db

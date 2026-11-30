@@ -167,34 +167,21 @@ class SemanticSearchViewModel : ViewModel() {
 
         when (item) {
             is SearchResultItem.SongItem -> {
-                val song = item.song
-                val songResults = allRankedResults.filterIsInstance<SearchResultItem.SongItem>()
-                val audioTracks = songResults.map { sItem ->
-                    AudioTrack(
-                        song = sItem.song,
-                        artistName = sItem.artistName,
-                        imageUrl = sItem.imageUrl,
-                        artistId = sItem.artistId,
-                        albumTitle = sItem.albumTitle
-                    )
-                }
-                val clickedIndex = songResults.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+                val track = AudioTrack(
+                    song = item.song,
+                    artistName = item.artistName,
+                    imageUrl = item.imageUrl,
+                    artistId = item.artistId,
+                    albumTitle = item.albumTitle
+                )
 
                 AudioPlayerManager.playQueue(
-                    tracks = if (audioTracks.isNotEmpty()) audioTracks else listOf(
-                        AudioTrack(
-                            song = song,
-                            artistName = item.artistName,
-                            imageUrl = item.imageUrl,
-                            artistId = item.artistId,
-                            albumTitle = item.albumTitle
-                        )
-                    ),
-                    startIndex = clickedIndex,
+                    tracks = listOf(track),
+                    startIndex = 0,
                     context = context,
-                    contextTitle = "Semantic Search: ${_uiState.value.query}",
-                    contextId = "semantic_search",
-                    contextType = "search"
+                    contextTitle = null,
+                    contextId = null,
+                    contextType = null
                 )
             }
             is SearchResultItem.AlbumItem -> {
@@ -284,7 +271,9 @@ class SemanticSearchViewModel : ViewModel() {
                                 tracks = listOf(track),
                                 startIndex = 0,
                                 context = context,
-                                contextTitle = "Search"
+                                contextTitle = null,
+                                contextId = null,
+                                contextType = null
                             )
                         }
                     } catch (_: Exception) {}

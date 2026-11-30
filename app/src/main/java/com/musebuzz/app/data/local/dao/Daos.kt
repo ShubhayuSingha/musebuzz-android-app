@@ -194,6 +194,15 @@ interface LikedSongDao {
 
     @Query("SELECT * FROM liked_songs WHERE sync_status != ${SyncStatus.SYNCED}")
     suspend fun getPendingLikedSongs(): List<LikedSongEntity>
+
+    @Query("SELECT * FROM liked_songs WHERE song_id = :songId LIMIT 1")
+    suspend fun getLikedSong(songId: String): LikedSongEntity?
+
+    @Query("DELETE FROM liked_songs WHERE sync_status = ${SyncStatus.SYNCED} AND song_id NOT IN (:remoteSongIds)")
+    suspend fun deleteSyncedLikesNotIn(remoteSongIds: List<String>)
+
+    @Query("DELETE FROM liked_songs WHERE sync_status = ${SyncStatus.SYNCED}")
+    suspend fun deleteAllSyncedLikes()
 }
 
 data class SavedAlbumAccessItem(
@@ -398,8 +407,23 @@ interface PlaybackStateDao {
     @Query("SELECT * FROM playback_state ORDER BY updated_at DESC LIMIT 1")
     suspend fun getLatestPlaybackState(): PlaybackStateEntity?
 
+    @Query("SELECT * FROM playback_state WHERE user_id = :userId LIMIT 1")
+    suspend fun getPlaybackStateForUser(userId: String): PlaybackStateEntity?
+
+    @Query("SELECT * FROM playback_state WHERE sync_status != ${SyncStatus.SYNCED} ORDER BY updated_at DESC LIMIT 1")
+    suspend fun getPendingPlaybackState(): PlaybackStateEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun savePlaybackState(playbackState: PlaybackStateEntity)
+
+    @Query("UPDATE playback_state SET sync_status = ${SyncStatus.SYNCED} WHERE user_id = :userId AND updated_at = :updatedAt")
+    suspend fun markPlaybackStateSynced(userId: String, updatedAt: String)
+
+    @Query("DELETE FROM playback_state WHERE user_id != :userId")
+    suspend fun deleteOtherUsersPlaybackState(userId: String)
+
+    @Query("DELETE FROM playback_state")
+    suspend fun clearAllPlaybackState()
 }
 
 @Dao

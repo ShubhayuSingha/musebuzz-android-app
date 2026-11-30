@@ -170,20 +170,25 @@ class AuthViewModel : ViewModel() {
                     android.util.Log.w("AuthViewModel", "Sync flush before logout error: ${e.message}")
                 }
 
-                // 3. Revoke cloud session
+                // 3. Cancel any queued background sync/download workers before signing out
+                com.musebuzz.app.data.local.PlaybackSyncWorker.cancel(context)
+                com.musebuzz.app.data.local.DownloadManager.resetOnLogout()
+
+                // 4. Revoke cloud session
                 Supabase.client.auth.signOut()
 
-                // 4. Complete Clean Slate: Cancel downloads, wipe local database, downloads, image cache, and reset shared prefs
+                // 5. Complete Clean Slate: wipe local database, downloads, image cache, WAL outbox, and all shared prefs
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     try {
-                        com.musebuzz.app.data.local.DownloadManager.resetOnLogout()
                         com.musebuzz.app.data.local.MuseBuzzDatabase.getInstance(context).clearAllTables()
                         com.musebuzz.app.data.local.LocalStorageManager.clearAllDownloads()
                         com.musebuzz.app.data.local.LocalStorageManager.clearImageCache(context)
                         com.musebuzz.app.data.local.LocalStorageManager.clearAuthPrefs(context)
-                        context.getSharedPreferences("musebuzz_network_prefs", android.content.Context.MODE_PRIVATE).edit().clear().apply()
-                        context.getSharedPreferences("musebuzz_player_ui", android.content.Context.MODE_PRIVATE).edit().clear().apply()
-                        context.getSharedPreferences("playback_snapshot_pref", android.content.Context.MODE_PRIVATE).edit().clear().apply()
+                        com.musebuzz.app.data.local.PlaybackOutboxStore.clearAll(context)
+                        context.getSharedPreferences("musebuzz_network_prefs", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+                        context.getSharedPreferences("musebuzz_player_ui", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+                        context.getSharedPreferences("playback_snapshot_pref", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+                        context.getSharedPreferences("musebuzz_lyrics_prefs", android.content.Context.MODE_PRIVATE).edit().clear().commit()
                     } catch (e: Exception) {
                         android.util.Log.e("AuthViewModel", "Error clearing local data on logout: ${e.message}", e)
                     }
