@@ -139,7 +139,7 @@ object SyncManager {
                 if (includeRemotePull) {
                     syncDown(userId)
                     DownloadManager.resumeWifiDownloadsIfConnected()
-                    DownloadManager.syncDownloadedCollections()
+                    DownloadManager.refreshDownloadedParents()
                 }
 
                 Log.i(TAG, "Completed synchronized flush (criticalSuccess=$criticalSyncSuccess).")

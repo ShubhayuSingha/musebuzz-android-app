@@ -256,14 +256,15 @@ data class SongDownloadEntity(
 
 @Entity(
     tableName = "download_queue",
+    primaryKeys = ["song_id", "parent_type", "parent_id"],
     indices = [
+        Index(value = ["song_id"]),
         Index(value = ["parent_type", "parent_id"]),
         Index(value = ["status"]),
         Index(value = ["created_at"])
     ]
 )
 data class DownloadQueueEntity(
-    @PrimaryKey
     val song_id: String,
     val parent_type: String, // "playlist", "album", "liked", "mix"
     val parent_id: String,

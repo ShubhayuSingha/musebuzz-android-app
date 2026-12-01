@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
 import com.musebuzz.app.data.local.DownloadManager
@@ -154,9 +155,7 @@ fun ArtistScreen(
             }
 
             val fallbackAsset = "file:///android_asset/artist_placeholder.svg"
-            val isOnline = com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()
-            val isRemoteUrl = uiState.imageUrl?.startsWith("http://") == true || uiState.imageUrl?.startsWith("https://") == true
-            val imageSource = if (!uiState.imageUrl.isNullOrBlank() && (isOnline || !isRemoteUrl)) uiState.imageUrl else fallbackAsset
+            val imageSource = if (!uiState.imageUrl.isNullOrBlank()) uiState.imageUrl else fallbackAsset
 
             val listState = rememberLazyListState()
             val focusManager = LocalFocusManager.current
@@ -217,7 +216,7 @@ fun ArtistScreen(
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
                                     // 1. Circular Profile Photo Art
-                                    AsyncImage(
+                                    SubcomposeAsyncImage(
                                         model = ImageRequest.Builder(appContext)
                                             .data(imageSource)
                                             .decoderFactory(SvgDecoder.Factory())
@@ -228,7 +227,18 @@ fun ArtistScreen(
                                             .size(200.dp)
                                             .clip(CircleShape)
                                             .background(MaterialTheme.colorScheme.surfaceVariant),
-                                        contentScale = ContentScale.Crop
+                                        contentScale = ContentScale.Crop,
+                                        error = {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(appContext)
+                                                    .data(fallbackAsset)
+                                                    .decoderFactory(SvgDecoder.Factory())
+                                                    .build(),
+                                                contentDescription = name,
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentScale = ContentScale.Crop
+                                            )
+                                        }
                                     )
 
                                     Spacer(modifier = Modifier.height(20.dp))

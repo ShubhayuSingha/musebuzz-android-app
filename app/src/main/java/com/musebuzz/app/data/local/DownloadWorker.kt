@@ -73,6 +73,7 @@ class DownloadWorker(
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
         // 1. Content Intent: Tapping notification opens app and navigates to the downloading/paused collection
         val tapIntent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -255,8 +256,10 @@ class DownloadWorker(
                 // Check if the parent collection was cancelled while this song was waiting in queue
                 if (!DownloadManager.isParentDownloaded(parentType, parentId)) {
                     Log.i(TAG, "Parent $parentType:$parentId was cancelled. Discarding queued song $songId")
-                    queueDao.remove(songId)
-                    DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    queueDao.remove(songId, parentType, parentId)
+                    if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    }
                     continue
                 }
 
@@ -264,7 +267,16 @@ class DownloadWorker(
                 val col = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
                 if (col?.status == "PAUSED") {
                     Log.i(TAG, "Parent $parentType:$parentId is PAUSED. Pausing queued item $songId")
-                    queueDao.updateStatus(songId, "PAUSED")
+                    queueDao.updateStatus(songId, parentType, parentId, "PAUSED")
+                    continue
+                }
+
+                if (!DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                    Log.i(TAG, "Song $songId was removed from $parentType:$parentId before download. Discarding.")
+                    queueDao.remove(songId, parentType, parentId)
+                    if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    }
                     continue
                 }
 
@@ -273,7 +285,7 @@ class DownloadWorker(
                 val parentTotal = col?.total_songs ?: (totalCompletedInSession + remainingInQueue)
                 val parentDone = (parentTotal - remainingInQueue).coerceAtLeast(totalCompletedInSession)
 
-                queueDao.updateStatus(songId, "DOWNLOADING")
+                queueDao.updateStatus(songId, parentType, parentId, "DOWNLOADING")
                 DownloadManager.updateSongState(songId, DownloadStatus.Progress(0f, 0L, 0L))
 
                 try {
@@ -302,7 +314,7 @@ class DownloadWorker(
                     }
 
                     if (song == null) {
-                        queueDao.updateStatus(songId, "FAILED", "Metadata unavailable")
+                        queueDao.updateStatus(songId, parentType, parentId, "FAILED", "Metadata unavailable")
                         DownloadManager.updateSongState(songId, DownloadStatus.Failed("Metadata unavailable"))
                         continue
                     }
@@ -334,24 +346,33 @@ class DownloadWorker(
                     )
 
                     val success = DownloadManager.downloadSongInternal(song, parentType, parentId)
-                    if (!DownloadManager.isParentDownloaded(parentType, parentId)) {
-                        Log.i(TAG, "Parent $parentType:$parentId was cancelled during download of $songId. Discarding.")
-                        queueDao.remove(songId)
-                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    val endCol = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                    if (endCol?.status == "PAUSED") {
+                        queueDao.updateStatus(songId, parentType, parentId, "PAUSED")
+                        continue
+                    }
+                    if (!DownloadManager.isParentDownloaded(parentType, parentId) ||
+                        !DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)
+                    ) {
+                        Log.i(TAG, "Parent or song $songId removed/cancelled during download. Discarding.")
+                        queueDao.remove(songId, parentType, parentId)
+                        if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                            DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                        }
                         continue
                     }
 
                     if (success) {
-                        queueDao.updateStatus(songId, "COMPLETED")
+                        queueDao.updateStatus(songId, parentType, parentId, "COMPLETED")
                         DownloadManager.updateSongState(songId, DownloadStatus.Completed)
                         totalCompletedInSession++
                     } else {
-                        queueDao.updateStatus(songId, "FAILED", "Stream error")
+                        queueDao.updateStatus(songId, parentType, parentId, "FAILED", "Stream error")
                         DownloadManager.updateSongState(songId, DownloadStatus.Failed("Download failed"))
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "DownloadWorker failed on song $songId: ${e.message}", e)
-                    queueDao.updateStatus(songId, "FAILED", e.message)
+                    queueDao.updateStatus(songId, parentType, parentId, "FAILED", e.message)
                     DownloadManager.updateSongState(songId, DownloadStatus.Failed(e.message ?: "Download error"))
                 }
 

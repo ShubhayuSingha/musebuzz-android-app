@@ -31,7 +31,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -99,8 +101,14 @@ object DownloadManager {
     private val _parentStatuses = MutableStateFlow<Map<String, String>>(emptyMap())
     val parentStatuses: StateFlow<Map<String, String>> = _parentStatuses.asStateFlow()
 
+    private data class PendingSongCleanup(
+        val songId: String,
+        val albumId: String?
+    )
+
     private val downloadMutex = Mutex()
     private val _activeSyncJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val pendingCleanupSongs = java.util.concurrent.ConcurrentHashMap<String, PendingSongCleanup>()
     @Volatile
     private var isInitialized = false
 
@@ -176,18 +184,34 @@ object DownloadManager {
 
         // Hydrate download states continuously from persistent download_queue
         scope.launch {
+            fun statusRank(status: DownloadStatus): Int = when (status) {
+                is DownloadStatus.Progress -> 4
+                DownloadStatus.Completed -> 3
+                DownloadStatus.Queued -> 2
+                is DownloadStatus.Paused -> 1
+                is DownloadStatus.Failed -> 0
+                else -> -1
+            }
+
             db.downloadQueueDao().getAllQueueFlow().collect { queueItems ->
                 val newStates = mutableMapOf<String, DownloadStatus>()
                 for (item in queueItems) {
-                    when (item.status) {
-                        "QUEUED" -> newStates[item.song_id] = DownloadStatus.Queued
-                        "DOWNLOADING" -> newStates[item.song_id] = DownloadStatus.Progress(
+                    val mapped: DownloadStatus? = when (item.status) {
+                        "QUEUED" -> DownloadStatus.Queued
+                        "DOWNLOADING" -> DownloadStatus.Progress(
                             if (item.total_bytes > 0) item.bytes_downloaded.toFloat() / item.total_bytes else 0f,
                             item.bytes_downloaded,
                             item.total_bytes
                         )
-                        "COMPLETED" -> newStates[item.song_id] = DownloadStatus.Completed
-                        "FAILED" -> newStates[item.song_id] = DownloadStatus.Failed(item.error_message ?: "Error")
+                        "COMPLETED" -> DownloadStatus.Completed
+                        "FAILED" -> DownloadStatus.Failed(item.error_message ?: "Error")
+                        else -> null
+                    }
+                    if (mapped != null) {
+                        val existing = newStates[item.song_id]
+                        if (existing == null || statusRank(mapped) > statusRank(existing)) {
+                            newStates[item.song_id] = mapped
+                        }
                     }
                 }
                 if (newStates.isNotEmpty()) {
@@ -234,6 +258,21 @@ object DownloadManager {
             if (hasActiveDownloads && NetworkMonitor.isCurrentlyOnline()) {
                 com.musebuzz.app.service.MusicDownloadService.start(appContext ?: context)
             }
+        }
+
+        // Clean up any orphaned audio/cover files left behind from a mid-playback deletion before app exit
+        scope.launch {
+            cleanupOrphanedDownloadsOnStartup()
+        }
+
+        // Watch active playing track changes to clean up deferred deletions as soon as playback moves on
+        scope.launch {
+            AudioPlayerManager.playerState
+                .map { it.currentTrack?.song?.id }
+                .distinctUntilChanged()
+                .collect { activeSongId ->
+                    processPendingSongCleanups(activeSongId)
+                }
         }
     }
 
@@ -495,8 +534,16 @@ object DownloadManager {
             val queuedItems = db.downloadQueueDao().getQueueForParent(parentType, parentId)
             for (item in queuedItems) {
                 if (item.status != "COMPLETED") {
-                    db.downloadQueueDao().remove(item.song_id)
-                    _downloadStates.value = _downloadStates.value + (item.song_id to DownloadStatus.Idle)
+                    db.downloadQueueDao().remove(item.song_id, item.parent_type, item.parent_id)
+                    if (!db.downloadQueueDao().hasAnyPendingEntryForSong(item.song_id) &&
+                        !LocalStorageManager.isAudioDownloaded(item.song_id)
+                    ) {
+                        _downloadStates.value = _downloadStates.value + (item.song_id to DownloadStatus.Idle)
+                    }
+                    val songAlbumId = db.songDao().getSongById(item.song_id)?.album_id
+                    if (!songAlbumId.isNullOrBlank()) {
+                        cleanupAlbumImageIfUnreferenced(db, songAlbumId)
+                    }
                 }
             }
 
@@ -541,9 +588,26 @@ object DownloadManager {
         val ctx = appContext
         downloadJobsScope.launch {
             val db = getDb()
+            val queuedItems = db.downloadQueueDao().getQueueForParent(parentType, parentId)
             db.downloadQueueDao().removeForParent(parentType, parentId)
             db.downloadedCollectionDao().removeCollection(parentType, parentId)
             _downloadStates.value = _downloadStates.value - parentId - (if (parentType == "liked") setOf("liked") else emptySet())
+
+            for (item in queuedItems) {
+                if (!db.downloadQueueDao().hasAnyPendingEntryForSong(item.song_id) &&
+                    !LocalStorageManager.isAudioDownloaded(item.song_id)
+                ) {
+                    _downloadStates.value = _downloadStates.value - item.song_id
+                }
+                val albumId = db.songDao().getSongById(item.song_id)?.album_id
+                cleanupAbortedSongIfUnreferenced(db, item.song_id, albumId)
+            }
+            when (parentType.lowercase()) {
+                "album" -> cleanupAlbumImageIfUnreferenced(db, parentId)
+                "playlist" -> cleanupPlaylistImageIfUnreferenced(db, parentId)
+                "mix" -> cleanupMixImageIfUnreferenced(db, db.generatedPlaylistDao().getMixById(parentId)?.image_url)
+            }
+
             refreshDownloadedParents()
 
             if (ctx != null) {
@@ -619,9 +683,6 @@ object DownloadManager {
             return
         }
 
-        // Immediately start foreground service so user sees immediate feedback
-        com.musebuzz.app.service.MusicDownloadService.start(ctx)
-
         downloadJobsScope.launch {
             if (!NetworkMonitor.isCurrentlyOnline()) {
                 withContext(Dispatchers.Main) {
@@ -629,8 +690,64 @@ object DownloadManager {
                 }
                 return@launch
             }
+
+            // Start foreground service after passing online check so user sees "Preparing downloads..."
+            com.musebuzz.app.service.MusicDownloadService.start(ctx)
+
             val db = getDb()
-            val userId = currentUserId()
+            val userId = effectiveUserId()
+
+            // Cache missing song entities in Room so offline playback metadata is guaranteed
+            val songEntities = missingSongs.map { s ->
+                val existing = db.songDao().getSongById(s.id)
+                SongEntity(
+                    id = s.id,
+                    created_at = s.createdAt ?: existing?.created_at ?: java.time.Instant.now().toString(),
+                    title = s.title,
+                    duration_seconds = s.durationSeconds,
+                    album_id = s.albumId,
+                    song_path = s.songPath,
+                    language = s.language,
+                    lyrics_snippet = s.lyricsSnippet ?: existing?.lyrics_snippet,
+                    local_audio_path = existing?.local_audio_path,
+                    is_downloaded = existing?.is_downloaded ?: false,
+                    downloaded_at = existing?.downloaded_at
+                )
+            }
+            if (songEntities.isNotEmpty()) {
+                db.songDao().insertSongs(songEntities)
+            }
+
+            // Ensure collection cover image is stored/moved to downloads if missing
+            when (parentType.lowercase()) {
+                "album" -> {
+                    db.albumDao().getAlbumById(parentId)?.let { alb ->
+                        alb.image_path?.takeIf { it.isNotBlank() }?.let { imgPath ->
+                            val saved = downloadAndSaveImageSuspend(imgPath, ImageBucket.ALBUMS)
+                            if (saved != null && alb.local_image_path != saved.absolutePath) {
+                                db.albumDao().insertAlbum(alb.copy(local_image_path = saved.absolutePath))
+                            }
+                        }
+                    }
+                }
+                "playlist" -> {
+                    db.playlistDao().getPlaylistById(parentId)?.let { pl ->
+                        pl.image_path?.takeIf { it.isNotBlank() }?.let { imgPath ->
+                            val saved = downloadAndSaveImageSuspend(imgPath, ImageBucket.PLAYLISTS)
+                            if (saved != null && pl.local_image_path != saved.absolutePath) {
+                                db.playlistDao().insertPlaylist(pl.copy(local_image_path = saved.absolutePath))
+                            }
+                        }
+                    }
+                }
+                "mix" -> {
+                    db.generatedPlaylistDao().getMixById(parentId)?.let { mix ->
+                        mix.image_url?.takeIf { it.isNotBlank() }?.let { imgUrl ->
+                            downloadAndSaveImageSuspend(imgUrl, ImageBucket.ALBUMS)
+                        }
+                    }
+                }
+            }
 
             db.downloadedCollectionDao().insertCollection(
                 DownloadedCollectionEntity(
@@ -730,7 +847,7 @@ object DownloadManager {
         val shouldRemove = forceRemove || currentlyDownloaded
         val parentKey = "$parentType:$parentId"
 
-        if (!shouldRemove) {
+        if (!shouldRemove && NetworkMonitor.isCurrentlyOnline()) {
             // Post notification immediately (within ms) with "Preparing downloads..." so user gets instant visual feedback
             appContext?.let { ctx ->
                 com.musebuzz.app.service.MusicDownloadService.start(ctx)
@@ -743,6 +860,13 @@ object DownloadManager {
 
             if (shouldRemove) {
                 Log.i(TAG, "Removing download for $parentKey (offline/online safe)")
+                val queuedIds = db.downloadQueueDao().getQueueForParent(parentType, parentId).map { it.song_id }
+                val songsWithQueued = (songs + queuedIds.mapNotNull { qId ->
+                    db.songDao().getSongById(qId)?.let {
+                        Song(id = it.id, title = it.title, durationSeconds = it.duration_seconds, albumId = it.album_id, songPath = it.song_path, language = it.language, lyricsSnippet = it.lyrics_snippet, createdAt = it.created_at)
+                    }
+                }).distinctBy { it.id }
+
                 db.downloadQueueDao().removeForParent(parentType, parentId)
                 db.downloadedCollectionDao().removeCollection(parentType, parentId)
                 if (parentType == "liked") {
@@ -750,13 +874,13 @@ object DownloadManager {
                     if (userId.isNotBlank()) db.downloadedCollectionDao().removeCollection("liked", userId)
                 }
                 when (parentType) {
-                    "album" -> removeAlbumDownload(parentId, songs)
-                    "playlist" -> removePlaylistDownload(parentId, songs)
-                    "liked" -> removeLikedDownload(songs)
-                    "mix" -> removeMixDownload(parentId, songs)
+                    "album" -> removeAlbumDownload(parentId, songsWithQueued)
+                    "playlist" -> removePlaylistDownload(parentId, songsWithQueued)
+                    "liked" -> removeLikedDownload(songsWithQueued)
+                    "mix" -> removeMixDownload(parentId, songsWithQueued)
                 }
                 _downloadedParents.value = _downloadedParents.value - parentKey - "$parentType:$userId" - (if (parentType == "liked") setOf("liked", "liked:$userId") else emptySet())
-                val songIdsToRemove = songs.map { it.id }.toSet()
+                val songIdsToRemove = songsWithQueued.map { it.id }.toSet()
                 _downloadStates.value = _downloadStates.value - parentId - (if (parentType == "liked") setOf("liked", userId) else emptySet()) - songIdsToRemove
 
                 // If no pending items remain in the queue across the whole app, stop the download service!
@@ -837,7 +961,6 @@ object DownloadManager {
                             )
                         }
                         if (artist != null && !artist.id.isNullOrBlank()) {
-                            val savedArtistFile = artist.imagePath?.let { downloadAndSaveImageSuspend(it, ImageBucket.ARTISTS) }
                             val existingArtist = db.artistDao().getArtistById(artist.id)
                             db.artistDao().insertArtist(
                                 ArtistEntity(
@@ -845,7 +968,7 @@ object DownloadManager {
                                     created_at = artist.createdAt ?: existingArtist?.created_at ?: java.time.Instant.now().toString(),
                                     name = artist.name,
                                     image_path = artist.imagePath ?: existingArtist?.image_path,
-                                    local_image_path = savedArtistFile?.absolutePath ?: existingArtist?.local_image_path
+                                    local_image_path = existingArtist?.local_image_path
                                 )
                             )
                         }
@@ -902,6 +1025,9 @@ object DownloadManager {
                         )
                         val existingMix = db.generatedPlaylistDao().getMixById(parentId)
                         if (existingMix != null) {
+                            existingMix.image_url?.takeIf { it.isNotBlank() }?.let { imgUrl ->
+                                downloadAndSaveImageSuspend(imgUrl, ImageBucket.ALBUMS)
+                            }
                             db.generatedPlaylistDao().insertMix(existingMix.copy(is_downloaded = true))
                         }
                     }
@@ -1073,22 +1199,26 @@ object DownloadManager {
         Log.i(TAG, "Queued download for song: ${song.title} ($songId)")
 
         try {
-            // 1. Ensure Artist metadata and artwork are stored locally
+            if (!isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                Log.i(TAG, "Song $songId is no longer in $parentType:$parentId or queue before start; skipping.")
+                return@withContext false
+            }
+
+            // 1. Ensure Artist metadata (no artist image download)
             if (artist != null) {
                 val existingArtist = db.artistDao().getArtistById(artist.id)
-                val savedArtistFile = artist.imagePath?.let { downloadAndSaveImageSuspend(it, ImageBucket.ARTISTS) }
                 db.artistDao().insertArtist(
                     ArtistEntity(
                         id = artist.id,
                         created_at = artist.createdAt ?: existingArtist?.created_at ?: java.time.Instant.now().toString(),
                         name = artist.name,
                         image_path = artist.imagePath ?: existingArtist?.image_path,
-                        local_image_path = savedArtistFile?.absolutePath ?: existingArtist?.local_image_path
+                        local_image_path = existingArtist?.local_image_path
                     )
                 )
             }
 
-            // 2. Ensure Album (and Artist) metadata and artwork are stored locally
+            // 2. Ensure Album metadata and album cover artwork are stored locally
             if (album != null) {
                 val existingAlbum = db.albumDao().getAlbumById(album.id)
                 val savedAlbumFile = album.imagePath?.let { downloadAndSaveImageSuspend(it, ImageBucket.ALBUMS) }
@@ -1107,8 +1237,7 @@ object DownloadManager {
             } else if (!song.albumId.isNullOrBlank()) {
                 try {
                     var existingAlbum = db.albumDao().getAlbumById(song.albumId)
-                    var existingArtist = existingAlbum?.artist_id?.let { db.artistDao().getArtistById(it) }
-                    if ((existingAlbum == null || existingArtist == null || existingAlbum.image_path.isNullOrBlank()) && NetworkMonitor.isCurrentlyOnline()) {
+                    if ((existingAlbum == null || existingAlbum.image_path.isNullOrBlank()) && NetworkMonitor.isCurrentlyOnline()) {
                         val songData = Supabase.client.from("songs")
                             .select(
                                 columns = Columns.raw("""
@@ -1133,16 +1262,14 @@ object DownloadManager {
                             a.artists?.let { art ->
                                 if (!art.id.isNullOrBlank()) {
                                     val prevArtist = db.artistDao().getArtistById(art.id)
-                                    val artistImgFile = art.imagePath?.let { downloadAndSaveImageSuspend(it, ImageBucket.ARTISTS) }
                                     val updatedArtist = ArtistEntity(
                                         id = art.id,
                                         created_at = prevArtist?.created_at ?: java.time.Instant.now().toString(),
                                         name = art.name,
                                         image_path = art.imagePath ?: prevArtist?.image_path,
-                                        local_image_path = artistImgFile?.absolutePath ?: prevArtist?.local_image_path
+                                        local_image_path = prevArtist?.local_image_path
                                     )
                                     db.artistDao().insertArtist(updatedArtist)
-                                    existingArtist = updatedArtist
                                 }
                             }
                             if (!a.id.isNullOrBlank()) {
@@ -1164,20 +1291,12 @@ object DownloadManager {
                         }
                     }
 
-                    // Always ensure cover art exists in downloads/images/ even when Room album/artist rows were pre-populated by browsing
+                    // Always ensure album cover art exists in downloads/images/albums/ even when Room album row was pre-populated by browsing
                     existingAlbum?.let { albumRow ->
                         albumRow.image_path?.takeIf { it.isNotBlank() }?.let { imgPath ->
                             val savedFile = downloadAndSaveImageSuspend(imgPath, ImageBucket.ALBUMS)
                             if (savedFile != null && albumRow.local_image_path != savedFile.absolutePath) {
                                 db.albumDao().insertAlbum(albumRow.copy(local_image_path = savedFile.absolutePath))
-                            }
-                        }
-                    }
-                    existingArtist?.let { artistRow ->
-                        artistRow.image_path?.takeIf { it.isNotBlank() }?.let { imgPath ->
-                            val savedFile = downloadAndSaveImageSuspend(imgPath, ImageBucket.ARTISTS)
-                            if (savedFile != null && artistRow.local_image_path != savedFile.absolutePath) {
-                                db.artistDao().insertArtist(artistRow.copy(local_image_path = savedFile.absolutePath))
                             }
                         }
                     }
@@ -1204,17 +1323,20 @@ object DownloadManager {
 
                 _downloadStates.value = _downloadStates.value + (songId to DownloadStatus.Progress(0f, 0L, 0L))
 
+                var lastCancelCheckMs = 0L
                 val success = downloadStreamToFile(
                     downloadUrl,
                     localAudioFile,
                     isCancelled = {
-                        val inMem = isParentDownloaded(parentType, parentId)
-                        if (!inMem) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastCancelCheckMs < 400L) {
+                            false
+                        } else {
+                            lastCancelCheckMs = now
                             kotlinx.coroutines.runBlocking {
-                                val col = getDb().downloadedCollectionDao().getCollectionByParent(parentType, parentId)
-                                col == null
+                                !isSongStillInCollectionAndQueued(songId, parentType, parentId)
                             }
-                        } else false
+                        }
                     }
                 ) { progress, downloaded, total ->
                     _downloadStates.value = _downloadStates.value + (
@@ -1223,10 +1345,30 @@ object DownloadManager {
                 }
 
                 if (!success) {
+                    val col = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                    if (col?.status == "PAUSED") {
+                        Log.i(TAG, "Stream paused mid-flight for songId=$songId")
+                        return@withContext false
+                    }
+                    if (!isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                        Log.i(TAG, "Song $songId removed/cancelled mid-stream; cleaning up unreferenced files.")
+                        cleanupAbortedSongIfUnreferenced(db, songId, song.albumId)
+                        return@withContext false
+                    }
                     throw IllegalStateException("Failed to stream and write audio file for songId=$songId")
                 }
             } else {
                 Log.i(TAG, "Audio file already exists locally for songId=$songId. Skipping download, reusing file.")
+            }
+
+            // Double-check after download finishes: if removed from collection/queue mid-download, clean up!
+            if (!isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                val col = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                if (col?.status != "PAUSED") {
+                    Log.i(TAG, "Song $songId was removed from $parentType:$parentId during download; deleting unreferenced files.")
+                    cleanupAbortedSongIfUnreferenced(db, songId, song.albumId)
+                }
+                return@withContext false
             }
 
             // 4. Update SongEntity in Room (ensure lyrics snippet is fetched and cached)
@@ -1274,6 +1416,7 @@ object DownloadManager {
                 )
             )
 
+            pendingCleanupSongs.remove(songId)
             _downloadStates.value = _downloadStates.value + (songId to DownloadStatus.Completed)
             _downloadedSongIds.value = _downloadedSongIds.value + songId
             AudioPlayerManager.onSongDownloaded(songId)
@@ -1281,7 +1424,12 @@ object DownloadManager {
             true
         } catch (e: Exception) {
             Log.e(TAG, "Download failed for song $songId: ${e.message}", e)
-            _downloadStates.value = _downloadStates.value + (songId to DownloadStatus.Failed(e.message ?: "Unknown error"))
+            val col = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+            if (col?.status != "PAUSED" && !isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                cleanupAbortedSongIfUnreferenced(db, songId, song.albumId)
+            } else if (col?.status != "PAUSED") {
+                _downloadStates.value = _downloadStates.value + (songId to DownloadStatus.Failed(e.message ?: "Unknown error"))
+            }
             false
         }
             }
@@ -1306,18 +1454,18 @@ object DownloadManager {
                 .associate { it.id to DownloadStatus.Queued }
             _downloadStates.value = _downloadStates.value + queuedSongs
 
-            // Cache Album and Artist entities locally in Room
+            // Cache Album and Artist entities locally in Room (no artist image download)
             if (artist != null && !artist.id.isNullOrBlank()) {
+                val existingArtist = db.artistDao().getArtistById(artist.id)
                 db.artistDao().insertArtist(
                     ArtistEntity(
                         id = artist.id,
-                        created_at = artist.createdAt ?: java.time.Instant.now().toString(),
+                        created_at = artist.createdAt ?: existingArtist?.created_at ?: java.time.Instant.now().toString(),
                         name = artist.name,
-                        image_path = artist.imagePath,
-                        local_image_path = null
+                        image_path = artist.imagePath ?: existingArtist?.image_path,
+                        local_image_path = existingArtist?.local_image_path
                     )
                 )
-                artist.imagePath?.let { downloadAndSaveImage(it, "artist_images") }
             }
             db.albumDao().insertAlbum(
                 AlbumEntity(
@@ -1444,8 +1592,219 @@ object DownloadManager {
         }
     }
 
+    suspend fun isSongStillInCollectionAndQueued(
+        songId: String,
+        parentType: String,
+        parentId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val db = getDb()
+        val col = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+        val isCollectionActive = (col != null || isParentDownloaded(parentType, parentId)) && col?.status != "PAUSED"
+        if (!isCollectionActive) return@withContext false
+
+        val stillQueued = db.downloadQueueDao().exists(songId, parentType, parentId)
+        if (!stillQueued) return@withContext false
+
+        when (parentType.lowercase()) {
+            "liked" -> db.likedSongDao().isSongLiked(songId)
+            "playlist" -> db.playlistDao().isSongInPlaylist(parentId, songId)
+            "album" -> db.songDao().getSongById(songId)?.album_id == parentId
+            "mix" -> db.generatedPlaylistDao().getMixById(parentId)?.song_ids?.contains(songId) == true
+            else -> true
+        }
+    }
+
+    private suspend fun isAlbumImageProtectedByPendingCleanup(
+        db: MuseBuzzDatabase,
+        imagePathOrUrl: String
+    ): Boolean {
+        if (pendingCleanupSongs.isEmpty()) return false
+        val targetRel = LocalStorageManager.extractRelativeKey(ImageBucket.ALBUMS, imagePathOrUrl)
+        if (targetRel.isBlank()) return false
+        val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
+        return pendingCleanupSongs.values.any { pending ->
+            if (pending.songId != currentPlayingSongId) return@any false
+            val albId = pending.albumId ?: db.songDao().getSongById(pending.songId)?.album_id ?: return@any false
+            val albImg = db.albumDao().getAlbumById(albId)?.image_path ?: return@any false
+            LocalStorageManager.extractRelativeKey(ImageBucket.ALBUMS, albImg) == targetRel
+        }
+    }
+
+    private suspend fun handleRemovedOrAbortedSong(
+        db: MuseBuzzDatabase,
+        songId: String,
+        albumId: String?,
+        currentPlayingSongId: String?,
+        removedAudioIds: MutableSet<String>
+    ) {
+        val remaining = db.songDownloadDao().getReferenceCount(songId)
+        val hasPendingQueue = db.downloadQueueDao().hasAnyPendingEntryForSong(songId)
+        if (remaining <= 0 && !hasPendingQueue) {
+            db.songDao().markSongUnDownloaded(songId)
+            _downloadedSongIds.value = _downloadedSongIds.value - songId
+            _downloadStates.value = _downloadStates.value - songId
+
+            if (songId != currentPlayingSongId) {
+                pendingCleanupSongs.remove(songId)
+                LocalStorageManager.deleteAudioFile(songId, force = true)
+                removedAudioIds.add(songId)
+                Log.i(TAG, "Deleted physical audio file for song=$songId as reference count reached 0")
+            } else {
+                val resolvedAlbumId = albumId ?: db.songDao().getSongById(songId)?.album_id
+                pendingCleanupSongs[songId] = PendingSongCleanup(songId, resolvedAlbumId)
+                Log.i(TAG, "Deferred physical deletion for active playback song=$songId until track changes")
+            }
+        }
+    }
+
+    private suspend fun processPendingSongCleanups(activeSongId: String?) {
+        if (pendingCleanupSongs.isEmpty()) return
+        val db = database ?: return
+        val candidates = pendingCleanupSongs.values.filter { it.songId != activeSongId }
+        if (candidates.isEmpty()) return
+
+        for (pending in candidates) {
+            pendingCleanupSongs.remove(pending.songId)
+            try {
+                val remaining = db.songDownloadDao().getReferenceCount(pending.songId)
+                val hasPendingQueue = db.downloadQueueDao().hasAnyPendingEntryForSong(pending.songId)
+                val currentActive = AudioPlayerManager.playerState.value.currentTrack?.song?.id
+                if (remaining <= 0 && !hasPendingQueue && pending.songId != currentActive) {
+                    LocalStorageManager.deleteAudioFile(pending.songId, force = true)
+                    db.songDao().markSongUnDownloaded(pending.songId)
+                    _downloadedSongIds.value = _downloadedSongIds.value - pending.songId
+                    _downloadStates.value = _downloadStates.value - pending.songId
+
+                    val resolvedAlbumId = pending.albumId ?: db.songDao().getSongById(pending.songId)?.album_id
+                    if (!resolvedAlbumId.isNullOrBlank()) {
+                        cleanupAlbumImageIfUnreferenced(db, resolvedAlbumId)
+                    }
+                    Log.i(TAG, "Completed deferred cleanup for song=${pending.songId} after playback moved on")
+                } else if (pending.songId == currentActive) {
+                    pendingCleanupSongs[pending.songId] = pending
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed deferred cleanup for ${pending.songId}: ${e.message}")
+            }
+        }
+    }
+
+    private suspend fun cleanupOrphanedDownloadsOnStartup() = withContext(Dispatchers.IO) {
+        val db = database ?: return@withContext
+        try {
+            val diskSongIds = LocalStorageManager.getAllDownloadedAudioSongIds()
+            if (diskSongIds.isEmpty()) return@withContext
+
+            val playerState = AudioPlayerManager.playerState.value
+            val activeSongId = if (playerState.isPlaying) playerState.currentTrack?.song?.id else null
+            val affectedAlbumIds = mutableSetOf<String>()
+
+            for (songId in diskSongIds) {
+                if (songId == activeSongId) continue
+                val remaining = db.songDownloadDao().getReferenceCount(songId)
+                val hasPendingQueue = db.downloadQueueDao().hasAnyPendingEntryForSong(songId)
+                if (remaining <= 0 && !hasPendingQueue) {
+                    LocalStorageManager.deleteAudioFile(songId, force = true)
+                    db.songDao().markSongUnDownloaded(songId)
+                    _downloadedSongIds.value = _downloadedSongIds.value - songId
+                    db.songDao().getSongById(songId)?.album_id?.takeIf { it.isNotBlank() }?.let {
+                        affectedAlbumIds.add(it)
+                    }
+                    Log.i(TAG, "Startup sweep deleted orphaned audio file for song=$songId")
+                }
+            }
+
+            for (albumId in affectedAlbumIds) {
+                cleanupAlbumImageIfUnreferenced(db, albumId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Startup orphaned download cleanup failed: ${e.message}")
+        }
+    }
+
+    private suspend fun cleanupAbortedSongIfUnreferenced(
+        db: MuseBuzzDatabase,
+        songId: String,
+        albumId: String?
+    ) {
+        val removedAudioIds = mutableSetOf<String>()
+        val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
+        handleRemovedOrAbortedSong(db, songId, albumId, currentPlayingSongId, removedAudioIds)
+        if (removedAudioIds.isNotEmpty()) {
+            AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
+        }
+        val resolvedAlbumId = albumId ?: db.songDao().getSongById(songId)?.album_id
+        if (!resolvedAlbumId.isNullOrBlank()) {
+            cleanupAlbumImageIfUnreferenced(db, resolvedAlbumId)
+        }
+    }
+
+    private suspend fun isAlbumImageUsedByAnyDownloadedMix(db: MuseBuzzDatabase, imagePathOrUrl: String): Boolean {
+        val targetRel = LocalStorageManager.extractRelativeKey(ImageBucket.ALBUMS, imagePathOrUrl)
+        if (targetRel.isBlank()) return false
+        val allMixes = db.generatedPlaylistDao().getAllAvailableMixes()
+        return allMixes.any { mix ->
+            val mixActive = mix.is_downloaded || isParentDownloaded("mix", mix.id)
+            val mixUrl = mix.image_url
+            mixActive && !mixUrl.isNullOrBlank() &&
+                LocalStorageManager.extractRelativeKey(ImageBucket.ALBUMS, mixUrl) == targetRel
+        }
+    }
+
+    private suspend fun cleanupAlbumImageIfUnreferenced(db: MuseBuzzDatabase, albumId: String) {
+        try {
+            val album = db.albumDao().getAlbumById(albumId) ?: return
+            val imagePath = album.image_path?.takeIf { it.isNotBlank() } ?: return
+            if (isAlbumImageProtectedByPendingCleanup(db, imagePath)) {
+                Log.i(TAG, "Deferring album image cleanup for $albumId while active track finishes")
+                return
+            }
+            val albumRefs = db.albumDao().countActiveDownloadedReferencesForAlbumImage(imagePath)
+            val mixUsed = isAlbumImageUsedByAnyDownloadedMix(db, imagePath)
+            if (albumRefs <= 0 && !mixUsed) {
+                LocalStorageManager.deleteImageFile(ImageBucket.ALBUMS, imagePath)
+                db.albumDao().clearLocalImagePathByImagePath(imagePath)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed cleaning up album image for $albumId: ${e.message}")
+        }
+    }
+
+    private suspend fun cleanupPlaylistImageIfUnreferenced(db: MuseBuzzDatabase, playlistId: String) {
+        try {
+            val playlist = db.playlistDao().getPlaylistById(playlistId) ?: return
+            val imagePath = playlist.image_path?.takeIf { it.isNotBlank() } ?: return
+            val refs = db.playlistDao().countDownloadedPlaylistsByImagePath(imagePath)
+            if (refs <= 0) {
+                LocalStorageManager.deleteImageFile(ImageBucket.PLAYLISTS, imagePath)
+                db.playlistDao().clearLocalImagePath(playlistId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed cleaning up playlist image for $playlistId: ${e.message}")
+        }
+    }
+
+    private suspend fun cleanupMixImageIfUnreferenced(db: MuseBuzzDatabase, imageUrl: String?) {
+        if (imageUrl.isNullOrBlank()) return
+        try {
+            if (isAlbumImageProtectedByPendingCleanup(db, imageUrl)) {
+                Log.i(TAG, "Deferring mix image cleanup for $imageUrl while active track finishes")
+                return
+            }
+            val relKey = LocalStorageManager.extractRelativeKey(ImageBucket.ALBUMS, imageUrl)
+            val albumRefsDirect = db.albumDao().countActiveDownloadedReferencesForAlbumImage(imageUrl)
+            val albumRefsRel = if (relKey != imageUrl) db.albumDao().countActiveDownloadedReferencesForAlbumImage(relKey) else 0
+            val mixUsed = isAlbumImageUsedByAnyDownloadedMix(db, imageUrl)
+            if (albumRefsDirect <= 0 && albumRefsRel <= 0 && !mixUsed) {
+                LocalStorageManager.deleteImageFile(ImageBucket.ALBUMS, imageUrl)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed cleaning up mix image $imageUrl: ${e.message}")
+        }
+    }
+
     /**
-     * Remove download reference for a song. If no other collections reference this file, delete it from disk.
+     * Remove download reference for a song. If no other collections reference or queue this file, delete it from disk.
      */
     suspend fun removeSongDownload(
         songId: String,
@@ -1454,25 +1813,20 @@ object DownloadManager {
     ): Boolean = withContext(Dispatchers.IO) {
         val db = getDb()
         try {
+            val albumId = db.songDao().getSongById(songId)?.album_id
+            db.downloadQueueDao().remove(songId, parentType, parentId)
             db.songDownloadDao().removeDownloadReference(songId, parentType, parentId)
-            val remainingRefs = db.songDownloadDao().getReferenceCount(songId)
-            Log.i(TAG, "Removed reference for song=$songId (parentType=$parentType, parentId=$parentId). Remaining refs: $remainingRefs")
 
-            if (remainingRefs <= 0) {
-                val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
-                if (songId != currentPlayingSongId) {
-                    LocalStorageManager.deleteAudioFile(songId)
-                    db.songDao().markSongUnDownloaded(songId)
-                    _downloadedSongIds.value = _downloadedSongIds.value - songId
-                    Log.i(TAG, "Deleted physical audio file for song=$songId as reference count reached 0")
-                } else {
-                    Log.i(TAG, "Preserving physical audio file for active playback song=$songId")
-                }
-            } else {
-                Log.i(TAG, "Preserving physical audio file for song=$songId (active in $remainingRefs other collections)")
+            val removedAudioIds = mutableSetOf<String>()
+            val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
+            handleRemovedOrAbortedSong(db, songId, albumId, currentPlayingSongId, removedAudioIds)
+            if (removedAudioIds.isNotEmpty()) {
+                AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
             }
 
-            _downloadStates.value = _downloadStates.value - songId
+            if (!albumId.isNullOrBlank()) {
+                cleanupAlbumImageIfUnreferenced(db, albumId)
+            }
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to remove download for song $songId: ${e.message}", e)
@@ -1481,7 +1835,7 @@ object DownloadManager {
     }
 
     /**
-     * Remove download for an entire album. Automatically cleans up unreferenced audio files.
+     * Remove download for an entire album. Automatically cleans up unreferenced audio & image files.
      */
     suspend fun removeAlbumDownload(albumId: String, songs: List<Song> = emptyList()): Boolean = withContext(Dispatchers.IO) {
         val db = getDb()
@@ -1489,28 +1843,21 @@ object DownloadManager {
             val parentSongIds = db.songDownloadDao().getSongIdsForParent("album", albumId)
             val allTargetIds = (parentSongIds + songs.map { it.id }).distinct()
 
+            db.downloadQueueDao().removeForParent("album", albumId)
             db.songDownloadDao().removeParentReferences("album", albumId)
             db.savedAlbumDao().updateSavedAlbumDownloaded(albumId, false)
             db.downloadedCollectionDao().removeCollection("album", albumId)
 
-            val removedIds = mutableListOf<String>()
+            val removedAudioIds = mutableSetOf<String>()
             val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
             for (songId in allTargetIds) {
-                val remaining = db.songDownloadDao().getReferenceCount(songId)
-                if (remaining <= 0) {
-                    if (songId != currentPlayingSongId) {
-                        LocalStorageManager.deleteAudioFile(songId)
-                        db.songDao().markSongUnDownloaded(songId)
-                        removedIds.add(songId)
-                        Log.i(TAG, "Cleaned up orphaned song $songId after album un-download")
-                    } else {
-                        Log.i(TAG, "Preserving physical audio file for active playback song=$songId")
-                    }
-                }
+                handleRemovedOrAbortedSong(db, songId, albumId, currentPlayingSongId, removedAudioIds)
             }
-            if (removedIds.isNotEmpty()) {
-                _downloadedSongIds.value = _downloadedSongIds.value - removedIds.toSet()
+            if (removedAudioIds.isNotEmpty()) {
+                AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
             }
+
+            cleanupAlbumImageIfUnreferenced(db, albumId)
 
             _downloadedParents.value = _downloadedParents.value - "album:$albumId"
             _downloadStates.value = _downloadStates.value - albumId
@@ -1523,36 +1870,31 @@ object DownloadManager {
     }
 
     /**
-     * Remove download for an entire playlist. Automatically cleans up unreferenced audio files.
+     * Remove download for an entire playlist. Automatically cleans up unreferenced audio & image files.
      */
     suspend fun removePlaylistDownload(playlistId: String, songs: List<Song> = emptyList()): Boolean = withContext(Dispatchers.IO) {
         val db = getDb()
         try {
             val parentSongIds = db.songDownloadDao().getSongIdsForParent("playlist", playlistId)
             val allTargetIds = (parentSongIds + songs.map { it.id }).distinct()
+            val affectedAlbumIds = allTargetIds.mapNotNull { db.songDao().getSongById(it)?.album_id }.distinct()
 
+            db.downloadQueueDao().removeForParent("playlist", playlistId)
             db.songDownloadDao().removeParentReferences("playlist", playlistId)
             db.playlistDao().updatePlaylistDownloaded(playlistId, false)
             db.downloadedCollectionDao().removeCollection("playlist", playlistId)
 
-            val removedIds = mutableListOf<String>()
+            val removedAudioIds = mutableSetOf<String>()
             val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
             for (songId in allTargetIds) {
-                val remaining = db.songDownloadDao().getReferenceCount(songId)
-                if (remaining <= 0) {
-                    if (songId != currentPlayingSongId) {
-                        LocalStorageManager.deleteAudioFile(songId)
-                        db.songDao().markSongUnDownloaded(songId)
-                        removedIds.add(songId)
-                        Log.i(TAG, "Cleaned up orphaned song $songId after playlist un-download")
-                    } else {
-                        Log.i(TAG, "Preserving physical audio file for active playback song=$songId")
-                    }
-                }
+                handleRemovedOrAbortedSong(db, songId, null, currentPlayingSongId, removedAudioIds)
             }
-            if (removedIds.isNotEmpty()) {
-                _downloadedSongIds.value = _downloadedSongIds.value - removedIds.toSet()
+            if (removedAudioIds.isNotEmpty()) {
+                AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
             }
+
+            cleanupPlaylistImageIfUnreferenced(db, playlistId)
+            affectedAlbumIds.forEach { cleanupAlbumImageIfUnreferenced(db, it) }
 
             _downloadedParents.value = _downloadedParents.value - "playlist:$playlistId"
             _downloadStates.value = _downloadStates.value - playlistId
@@ -1574,29 +1916,12 @@ object DownloadManager {
             val parentSongIds = (db.songDownloadDao().getSongIdsForParent("liked", "liked") +
                 (if (userId.isNotBlank()) db.songDownloadDao().getSongIdsForParent("liked", userId) else emptyList())).distinct()
             val allTargetIds = (parentSongIds + songs.map { it.id }).distinct()
+            val affectedAlbumIds = allTargetIds.mapNotNull { db.songDao().getSongById(it)?.album_id }.distinct()
 
-            val removedIds = mutableListOf<String>()
-            val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
-            for (songId in allTargetIds) {
-                db.songDownloadDao().removeDownloadReference(songId, "liked", "liked")
-                if (userId.isNotBlank()) {
-                    db.songDownloadDao().removeDownloadReference(songId, "liked", userId)
-                }
-                val remaining = db.songDownloadDao().getReferenceCount(songId)
-                if (remaining <= 0) {
-                    if (songId != currentPlayingSongId) {
-                        LocalStorageManager.deleteAudioFile(songId)
-                        db.songDao().markSongUnDownloaded(songId)
-                        removedIds.add(songId)
-                    } else {
-                        Log.i(TAG, "Preserving physical audio file for active playback song=$songId")
-                    }
-                }
+            db.downloadQueueDao().removeForParent("liked", "liked")
+            if (userId.isNotBlank()) {
+                db.downloadQueueDao().removeForParent("liked", userId)
             }
-            if (removedIds.isNotEmpty()) {
-                _downloadedSongIds.value = _downloadedSongIds.value - removedIds.toSet()
-            }
-
             db.songDownloadDao().removeParentReferences("liked", "liked")
             if (userId.isNotBlank()) {
                 db.songDownloadDao().removeParentReferences("liked", userId)
@@ -1604,6 +1929,15 @@ object DownloadManager {
             db.downloadedCollectionDao().removeCollection("liked", "liked")
             if (userId.isNotBlank()) {
                 db.downloadedCollectionDao().removeCollection("liked", userId)
+            }
+
+            val removedAudioIds = mutableSetOf<String>()
+            val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
+            for (songId in allTargetIds) {
+                handleRemovedOrAbortedSong(db, songId, null, currentPlayingSongId, removedAudioIds)
+            }
+            if (removedAudioIds.isNotEmpty()) {
+                AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
             }
 
             db.userContextSettingsDao().saveContextSetting(
@@ -1614,6 +1948,8 @@ object DownloadManager {
                     updated_at = java.time.Instant.now().toString()
                 )
             )
+
+            affectedAlbumIds.forEach { cleanupAlbumImageIfUnreferenced(db, it) }
 
             _downloadedParents.value = _downloadedParents.value - "liked" - "liked:liked" - (if (userId.isNotBlank()) setOf("liked:$userId") else emptySet())
             _downloadStates.value = _downloadStates.value - "liked" - (if (userId.isNotBlank()) setOf(userId) else emptySet())
@@ -1634,27 +1970,19 @@ object DownloadManager {
         try {
             val parentSongIds = db.songDownloadDao().getSongIdsForParent("mix", mixId).distinct()
             val allTargetIds = (parentSongIds + songs.map { it.id }).distinct()
+            val affectedAlbumIds = allTargetIds.mapNotNull { db.songDao().getSongById(it)?.album_id }.distinct()
 
+            db.downloadQueueDao().removeForParent("mix", mixId)
             db.songDownloadDao().removeParentReferences("mix", mixId)
             db.downloadedCollectionDao().removeCollection("mix", mixId)
 
-            val removedIds = mutableListOf<String>()
+            val removedAudioIds = mutableSetOf<String>()
             val currentPlayingSongId = AudioPlayerManager.playerState.value.currentTrack?.song?.id
             for (songId in allTargetIds) {
-                db.songDownloadDao().removeDownloadReference(songId, "mix", mixId)
-                val remaining = db.songDownloadDao().getReferenceCount(songId)
-                if (remaining <= 0) {
-                    if (songId != currentPlayingSongId) {
-                        LocalStorageManager.deleteAudioFile(songId)
-                        db.songDao().markSongUnDownloaded(songId)
-                        removedIds.add(songId)
-                    } else {
-                        Log.i(TAG, "Preserving physical audio file for active playback song=$songId")
-                    }
-                }
+                handleRemovedOrAbortedSong(db, songId, null, currentPlayingSongId, removedAudioIds)
             }
-            if (removedIds.isNotEmpty()) {
-                _downloadedSongIds.value = _downloadedSongIds.value - removedIds.toSet()
+            if (removedAudioIds.isNotEmpty()) {
+                AudioPlayerManager.onDownloadsRemoved(removedAudioIds)
             }
 
             db.userContextSettingsDao().saveContextSetting(
@@ -1666,13 +1994,16 @@ object DownloadManager {
                 )
             )
 
+            val existingMix = db.generatedPlaylistDao().getMixById(mixId)
+            if (existingMix != null) {
+                db.generatedPlaylistDao().updateMixDownloaded(mixId, false)
+            }
+
             _downloadedParents.value = _downloadedParents.value - "mix:$mixId"
             _downloadStates.value = _downloadStates.value - mixId
 
-            val existingMix = db.generatedPlaylistDao().getMixById(mixId)
-            if (existingMix != null) {
-                db.generatedPlaylistDao().insertMix(existingMix.copy(is_downloaded = false))
-            }
+            affectedAlbumIds.forEach { cleanupAlbumImageIfUnreferenced(db, it) }
+            cleanupMixImageIfUnreferenced(db, existingMix?.image_url)
 
             Log.i(TAG, "Mix $mixId un-downloaded successfully")
             true
@@ -1762,21 +2093,19 @@ object DownloadManager {
     }
 
     suspend fun downloadAndSaveImageSuspend(imageKey: String, bucket: ImageBucket): File? = withContext(Dispatchers.IO) {
-        if (imageKey.isBlank()) return@withContext null
+        if (imageKey.isBlank() || bucket == ImageBucket.ARTISTS) return@withContext null
 
         val existing = LocalStorageManager.findExistingDownloadedImageFile(bucket, imageKey)
         if (existing != null) return@withContext existing
 
+        // Move from Coil diskCache into downloads/images/ if already cached (works offline too!)
+        val movedFromCache = LocalStorageManager.moveCachedImageToDownloads(bucket, imageKey)
+        if (movedFromCache != null) return@withContext movedFromCache
+
         if (!NetworkMonitor.isCurrentlyOnline()) return@withContext null
 
         return@withContext try {
-            val imageUrl = if (imageKey.startsWith("http://") || imageKey.startsWith("https://")) {
-                imageKey
-            } else {
-                val relativeKey = LocalStorageManager.extractRelativeKey(bucket, imageKey)
-                Supabase.client.storage.from(bucket.bucketName).publicUrl(relativeKey)
-            }
-
+            val imageUrl = LocalStorageManager.resolveRemoteImageUrl(bucket, imageKey)
             val imageFile = LocalStorageManager.getScopedImageFile(bucket, imageKey)
             val ok = downloadStreamToFile(imageUrl, imageFile) { _, _, _ -> }
             if (ok && imageFile.exists() && imageFile.length() > 0) imageFile else null
@@ -1788,6 +2117,7 @@ object DownloadManager {
 
     fun downloadAndSaveImage(imageKey: String, bucket: String) {
         val imageBucket = ImageBucket.fromBucketName(bucket)
+        if (imageBucket == ImageBucket.ARTISTS) return
         if (LocalStorageManager.isImageDownloaded(imageBucket, imageKey)) return
 
         scope.launch {
@@ -1796,9 +2126,8 @@ object DownloadManager {
     }
 
     private suspend fun backfillMissingDownloadedArtwork(db: MuseBuzzDatabase) {
-        if (!NetworkMonitor.isCurrentlyOnline()) return
         try {
-            // 1. Backfill album & artist artwork for all downloaded songs
+            // 1. Backfill album artwork for all downloaded songs (moves from cache or downloads if online)
             val downloadedSongs = db.songDao().getDownloadedSongs().first()
             val albumIds = downloadedSongs.mapNotNull { it.album_id }.distinct()
             if (albumIds.isNotEmpty()) {
@@ -1808,18 +2137,6 @@ object DownloadManager {
                         val saved = downloadAndSaveImageSuspend(imgPath, ImageBucket.ALBUMS)
                         if (saved != null && album.local_image_path != saved.absolutePath) {
                             db.albumDao().insertAlbum(album.copy(local_image_path = saved.absolutePath))
-                        }
-                    }
-                }
-                val artistIds = albums.mapNotNull { it.artist_id }.distinct()
-                if (artistIds.isNotEmpty()) {
-                    val artists = db.artistDao().getArtistsByIds(artistIds)
-                    for (artist in artists) {
-                        artist.image_path?.takeIf { it.isNotBlank() }?.let { imgPath ->
-                            val saved = downloadAndSaveImageSuspend(imgPath, ImageBucket.ARTISTS)
-                            if (saved != null && artist.local_image_path != saved.absolutePath) {
-                                db.artistDao().insertArtist(artist.copy(local_image_path = saved.absolutePath))
-                            }
                         }
                     }
                 }
@@ -1841,148 +2158,23 @@ object DownloadManager {
     }
 
     /**
-     * Proactively sync all downloaded collections (liked songs, playlists, albums, mixes).
-     * If on Wi-Fi (or if cellular downloads are allowed), any missing tracks are queued and downloaded.
+     * Auto-downloading of newly added songs is disabled per user preference.
+     * Users trigger explicit sync via Sync button (`syncCollectionDownload`).
      */
     suspend fun syncDownloadedCollections() = withContext(Dispatchers.IO) {
-        if (!NetworkMonitor.canDownloadNow(appContext)) {
-            Log.d(TAG, "Sync downloaded collections skipped: Not allowed on current network")
-            return@withContext
-        }
-
         val db = database ?: return@withContext
-        val userId = currentUserId()
-
         try {
-            // 1. Sync Liked Songs if downloaded
-            val isLikedDownloaded = isParentDownloaded("liked", "liked")
-            if (isLikedDownloaded) {
-                val likedEntities = db.likedSongDao().getLikedSongs().first().distinctBy { it.id }
-                val missingEntities = likedEntities.filter { !LocalStorageManager.isAudioDownloaded(it.id) }
-                if (missingEntities.isNotEmpty()) {
-                    var completed = likedEntities.size - missingEntities.size
-                    val total = likedEntities.size
-                    _downloadStates.value = _downloadStates.value + (
-                        "liked" to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                    )
-                    // Mark all missing songs as Queued so individual rows display the queue indicator immediately
-                    val queuedMap = missingEntities.associate { it.id to DownloadStatus.Queued }
-                    _downloadStates.value = _downloadStates.value + queuedMap
-
-                    for (entity in missingEntities) {
-                        val s = Song(
-                            id = entity.id,
-                            title = entity.title,
-                            durationSeconds = entity.duration_seconds,
-                            albumId = entity.album_id,
-                            songPath = entity.song_path,
-                            language = entity.language,
-                            lyricsSnippet = entity.lyrics_snippet,
-                            createdAt = entity.created_at
-                        )
-                        val ok = downloadSongInternal(s, "liked", "liked")
-                        if (ok) completed++
-                        _downloadStates.value = _downloadStates.value + (
-                            "liked" to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                        )
-                    }
-                    if (completed == total) {
-                        _downloadStates.value = _downloadStates.value + ("liked" to DownloadStatus.Completed)
-                    } else {
-                        _downloadStates.value = _downloadStates.value + ("liked" to DownloadStatus.Failed("Downloaded $completed/$total tracks. Tap to retry."))
-                    }
-                } else {
-                    _downloadStates.value = _downloadStates.value + ("liked" to DownloadStatus.Completed)
-                }
-            }
-
-            // 2. Sync Downloaded Playlists
-            val downloadedPlaylists = db.playlistDao().getDownloadedPlaylists().first().distinctBy { it.id }
-            for (pl in downloadedPlaylists) {
-                val plEntities = db.playlistDao().getSongsForPlaylistOnce(pl.id)
-                val missingEntities = plEntities.filter { !LocalStorageManager.isAudioDownloaded(it.id) }
-                if (missingEntities.isNotEmpty()) {
-                    var completed = plEntities.size - missingEntities.size
-                    val total = plEntities.size
-                    _downloadStates.value = _downloadStates.value + (
-                        pl.id to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                    )
-                    val queuedMap = missingEntities.associate { it.id to DownloadStatus.Queued }
-                    _downloadStates.value = _downloadStates.value + queuedMap
-
-                    for (entity in missingEntities) {
-                        val s = Song(
-                            id = entity.id,
-                            title = entity.title,
-                            durationSeconds = entity.duration_seconds,
-                            albumId = entity.album_id,
-                            songPath = entity.song_path,
-                            language = entity.language,
-                            lyricsSnippet = entity.lyrics_snippet,
-                            createdAt = entity.created_at
-                        )
-                        val ok = downloadSongInternal(s, "playlist", pl.id)
-                        if (ok) completed++
-                        _downloadStates.value = _downloadStates.value + (
-                            pl.id to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                        )
-                    }
-                    if (completed == total) {
-                        _downloadStates.value = _downloadStates.value + (pl.id to DownloadStatus.Completed)
-                    } else {
-                        _downloadStates.value = _downloadStates.value + (pl.id to DownloadStatus.Failed("Downloaded $completed/$total tracks. Tap to retry."))
-                    }
-                } else {
-                    _downloadStates.value = _downloadStates.value + (pl.id to DownloadStatus.Completed)
-                }
-            }
-
-            // 3. Sync Downloaded Albums
-            val downloadedAlbums = db.savedAlbumDao().getDownloadedAlbums().first().distinctBy { it.id }
-            for (alb in downloadedAlbums) {
-                val albEntities = db.songDao().getSongsByAlbumId(alb.id)
-                val missingEntities = albEntities.filter { !LocalStorageManager.isAudioDownloaded(it.id) }
-                if (missingEntities.isNotEmpty()) {
-                    var completed = albEntities.size - missingEntities.size
-                    val total = albEntities.size
-                    _downloadStates.value = _downloadStates.value + (
-                        alb.id to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                    )
-                    val queuedMap = missingEntities.associate { it.id to DownloadStatus.Queued }
-                    _downloadStates.value = _downloadStates.value + queuedMap
-
-                    for (entity in missingEntities) {
-                        val s = Song(
-                            id = entity.id,
-                            title = entity.title,
-                            durationSeconds = entity.duration_seconds,
-                            albumId = entity.album_id,
-                            songPath = entity.song_path,
-                            language = entity.language,
-                            lyricsSnippet = entity.lyrics_snippet,
-                            createdAt = entity.created_at
-                        )
-                        val ok = downloadSongInternal(s, "album", alb.id)
-                        if (ok) completed++
-                        _downloadStates.value = _downloadStates.value + (
-                            alb.id to DownloadStatus.Syncing("Syncing ($completed/$total)...", completed.toFloat() / total)
-                        )
-                    }
-                    if (completed == total) {
-                        _downloadStates.value = _downloadStates.value + (alb.id to DownloadStatus.Completed)
-                    } else {
-                        _downloadStates.value = _downloadStates.value + (alb.id to DownloadStatus.Failed("Downloaded $completed/$total tracks. Tap to retry."))
-                    }
-                } else {
-                    _downloadStates.value = _downloadStates.value + (alb.id to DownloadStatus.Completed)
-                }
-            }
-
-            // 4. Backfill any missing artwork files for already-downloaded songs/collections
+            refreshDownloadedParents()
             backfillMissingDownloadedArtwork(db)
         } catch (e: Exception) {
             Log.w(TAG, "Error during syncDownloadedCollections: ${e.message}")
         }
+    }
+
+    enum class WifiDownloadAction {
+        DOWNLOAD,
+        SYNC,
+        RESUME
     }
 
     data class PendingWifiDownload(
@@ -1991,7 +2183,8 @@ object DownloadManager {
         val songs: List<Song>,
         val artist: Artist? = null,
         val album: Album? = null,
-        val playlist: Playlist? = null
+        val playlist: Playlist? = null,
+        val action: WifiDownloadAction = WifiDownloadAction.DOWNLOAD
     )
 
     private val _pendingWifiDownloads = java.util.Collections.synchronizedList(mutableListOf<PendingWifiDownload>())
@@ -2002,7 +2195,8 @@ object DownloadManager {
         songs: List<Song>,
         artist: Artist? = null,
         album: Album? = null,
-        playlist: Playlist? = null
+        playlist: Playlist? = null,
+        action: WifiDownloadAction = WifiDownloadAction.DOWNLOAD
     ) {
         _downloadStates.value = _downloadStates.value + (parentId to DownloadStatus.WaitingForWifi)
         if (parentType == "liked") {
@@ -2011,10 +2205,10 @@ object DownloadManager {
         synchronized(_pendingWifiDownloads) {
             _pendingWifiDownloads.removeAll { it.parentId == parentId && it.parentType == parentType }
             _pendingWifiDownloads.add(
-                PendingWifiDownload(parentType, parentId, songs, artist, album, playlist)
+                PendingWifiDownload(parentType, parentId, songs, artist, album, playlist, action)
             )
         }
-        Log.i(TAG, "Queued $parentType:$parentId for Wi-Fi download")
+        Log.i(TAG, "Queued $parentType:$parentId for Wi-Fi ($action)")
     }
 
     fun isWaitingForWifi(parentId: String): Boolean {
@@ -2035,14 +2229,25 @@ object DownloadManager {
         if (pending.isNotEmpty()) {
             Log.i(TAG, "Resuming ${pending.size} pending Wi-Fi downloads...")
             for (item in pending) {
-                toggleParentDownload(
-                    parentType = item.parentType,
-                    parentId = item.parentId,
-                    songs = item.songs,
-                    artist = item.artist,
-                    album = item.album,
-                    playlist = item.playlist
-                )
+                when (item.action) {
+                    WifiDownloadAction.DOWNLOAD -> toggleParentDownload(
+                        parentType = item.parentType,
+                        parentId = item.parentId,
+                        songs = item.songs,
+                        artist = item.artist,
+                        album = item.album,
+                        playlist = item.playlist
+                    )
+                    WifiDownloadAction.SYNC -> syncCollectionDownload(
+                        parentType = item.parentType,
+                        parentId = item.parentId,
+                        songs = item.songs
+                    )
+                    WifiDownloadAction.RESUME -> resumeCollectionDownload(
+                        parentType = item.parentType,
+                        parentId = item.parentId
+                    )
+                }
             }
         }
     }

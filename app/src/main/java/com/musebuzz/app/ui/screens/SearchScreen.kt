@@ -32,9 +32,11 @@ import coil.compose.AsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
 import com.musebuzz.app.data.local.DownloadManager
+import com.musebuzz.app.data.local.DownloadStatus
+import com.musebuzz.app.data.local.ImageBucket
+import com.musebuzz.app.data.local.LocalStorageManager
 import com.musebuzz.app.data.models.SearchResultItem
 import com.musebuzz.app.data.models.SearchHistoryRow
-import com.musebuzz.app.data.local.DownloadStatus
 import com.musebuzz.app.ui.components.SleekCloseIcon
 import com.musebuzz.app.ui.components.SleekDownloadedIcon
 import com.musebuzz.app.ui.components.SongDownloadIndicator
@@ -43,7 +45,6 @@ import com.musebuzz.app.ui.components.SleekMoreVertIcon
 import com.musebuzz.app.ui.components.SleekSearchIcon
 import com.musebuzz.app.ui.components.SongActionSheet
 import com.musebuzz.app.viewmodels.SearchViewModel
-import io.github.jan.supabase.storage.storage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -451,15 +452,12 @@ private fun HistoryRowItem(
 ) {
     val isArtist = item.itemType.equals("artist", ignoreCase = true)
     val imageSource = if (!item.imagePath.isNullOrBlank()) {
-        if (item.imagePath.startsWith("http")) item.imagePath
-        else {
-            val bucket = when (item.itemType.lowercase()) {
-                "artist" -> "artist_images"
-                "playlist" -> "playlist_images"
-                else -> "images"
-            }
-            com.musebuzz.app.data.Supabase.client.storage.from(bucket).publicUrl(item.imagePath)
+        val bucket = when (item.itemType.lowercase()) {
+            "artist" -> ImageBucket.ARTISTS
+            "playlist" -> ImageBucket.PLAYLISTS
+            else -> ImageBucket.ALBUMS
         }
+        LocalStorageManager.resolveImageUri(bucket, item.imagePath) ?: fallbackAsset
     } else fallbackAsset
 
     Row(

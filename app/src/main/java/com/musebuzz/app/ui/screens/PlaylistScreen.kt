@@ -92,6 +92,7 @@ fun PlaylistScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var activeDialogType by remember { mutableStateOf<CollectionDialogType?>(null) }
     var showCellularDialog by remember { mutableStateOf(false) }
+    var pendingCellularAction by remember { mutableStateOf(DownloadManager.WifiDownloadAction.DOWNLOAD) }
 
     // Track Long-Press Bottom Sheet State
     var showBottomSheet by remember { mutableStateOf(false) }
@@ -350,6 +351,7 @@ fun PlaylistScreen(
                                                     if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
                                                         android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to download.", android.widget.Toast.LENGTH_SHORT).show()
                                                     } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                                                        pendingCellularAction = DownloadManager.WifiDownloadAction.DOWNLOAD
                                                         showCellularDialog = true
                                                     } else {
                                                         activeDialogType = CollectionDialogType.DOWNLOAD_CONFIRM
@@ -713,7 +715,14 @@ fun PlaylistScreen(
                 DownloadManager.pauseCollectionDownload("playlist", playlistId)
             },
             onResumeDownload = {
-                DownloadManager.resumeCollectionDownload("playlist", playlistId)
+                if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
+                    android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to resume.", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                    pendingCellularAction = DownloadManager.WifiDownloadAction.RESUME
+                    showCellularDialog = true
+                } else {
+                    DownloadManager.resumeCollectionDownload("playlist", playlistId)
+                }
             },
             onStopAndKeepDownloaded = {
                 DownloadManager.stopAndKeepDownloaded("playlist", playlistId)
@@ -737,11 +746,18 @@ fun PlaylistScreen(
                 )
             },
             onSyncDownload = {
-                DownloadManager.syncCollectionDownload(
-                    parentType = "playlist",
-                    parentId = playlistId,
-                    songs = allPlaylistSongs
-                )
+                if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
+                    android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to sync.", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                    pendingCellularAction = DownloadManager.WifiDownloadAction.SYNC
+                    showCellularDialog = true
+                } else {
+                    DownloadManager.syncCollectionDownload(
+                        parentType = "playlist",
+                        parentId = playlistId,
+                        songs = allPlaylistSongs
+                    )
+                }
             }
         )
 
@@ -755,12 +771,26 @@ fun PlaylistScreen(
                     }
                     val playlist = uiState.playlist
                     val songsList = uiState.songs.map { it.song }
-                    DownloadManager.toggleParentDownload(
-                        parentType = "playlist",
-                        parentId = playlistId,
-                        songs = songsList,
-                        playlist = playlist
-                    )
+                    when (pendingCellularAction) {
+                        DownloadManager.WifiDownloadAction.DOWNLOAD -> {
+                            DownloadManager.toggleParentDownload(
+                                parentType = "playlist",
+                                parentId = playlistId,
+                                songs = songsList,
+                                playlist = playlist
+                            )
+                        }
+                        DownloadManager.WifiDownloadAction.SYNC -> {
+                            DownloadManager.syncCollectionDownload(
+                                parentType = "playlist",
+                                parentId = playlistId,
+                                songs = songsList
+                            )
+                        }
+                        DownloadManager.WifiDownloadAction.RESUME -> {
+                            DownloadManager.resumeCollectionDownload("playlist", playlistId)
+                        }
+                    }
                 },
                 onWaitForWifi = {
                     showCellularDialog = false
@@ -770,7 +800,8 @@ fun PlaylistScreen(
                         parentType = "playlist",
                         parentId = playlistId,
                         songs = songsList,
-                        playlist = playlist
+                        playlist = playlist,
+                        action = pendingCellularAction
                     )
                     android.widget.Toast.makeText(appContext, "Download will start when connected to Wi-Fi", android.widget.Toast.LENGTH_SHORT).show()
                 }

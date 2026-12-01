@@ -100,15 +100,12 @@ object LikeManager {
                 Log.e(TAG, "Failed saving/syncing like toggle for $songId: ${e.message}", e)
             }
 
-            // 4. Auto-download or remove if Liked Songs collection is downloaded
-            if (DownloadManager.isParentDownloaded("liked", "liked") || DownloadManager.isParentDownloaded("liked", effectiveUserId)) {
-                if (isCurrentlyLiked) {
-                    DownloadManager.removeSongDownload(songId, "liked", "liked")
-                    if (effectiveUserId.isNotBlank()) {
-                        DownloadManager.removeSongDownload(songId, "liked", effectiveUserId)
-                    }
-                } else {
-                    DownloadManager.downloadSongById(songId, "liked", "liked")
+            // 4. Immediately clean up download reference / queue / unreferenced files when unliked;
+            // never auto-download on like (user taps Sync manually).
+            if (isCurrentlyLiked) {
+                DownloadManager.removeSongDownload(songId, "liked", "liked")
+                if (effectiveUserId.isNotBlank()) {
+                    DownloadManager.removeSongDownload(songId, "liked", effectiveUserId)
                 }
             }
         }

@@ -23,9 +23,7 @@ import coil.compose.AsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
 import com.musebuzz.app.data.LibraryManager
-import com.musebuzz.app.data.Supabase
 import com.musebuzz.app.data.models.Playlist
-import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -138,8 +136,10 @@ fun AddToPlaylistSheet(
                         key = { it.id }
                     ) { playlist ->
                         val imageUrl = playlist.imagePath?.takeIf { it.isNotBlank() }?.let { path ->
-                            if (path.startsWith("http")) path
-                            else Supabase.client.storage.from("playlist_images").publicUrl(path)
+                            com.musebuzz.app.data.local.LocalStorageManager.resolveImageUri(
+                                com.musebuzz.app.data.local.ImageBucket.PLAYLISTS,
+                                path
+                            )
                         } ?: fallbackAsset
 
                         Row(

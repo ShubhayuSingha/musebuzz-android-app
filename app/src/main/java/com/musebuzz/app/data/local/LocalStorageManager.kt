@@ -219,6 +219,18 @@ object LocalStorageManager {
         return File(dir, "$songId.mp3")
     }
 
+    fun getAllDownloadedAudioSongIds(): List<String> {
+        val dir = audioDirectory ?: run {
+            val ctx = appContext ?: return emptyList()
+            File(File(ctx.filesDir, DOWNLOADS_DIR), AUDIO_DIR)
+        }
+        if (!dir.exists()) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".mp3") }
+            ?.map { it.name.removeSuffix(".mp3") }
+            ?: emptyList()
+    }
+
     fun isAudioDownloaded(songId: String): Boolean {
         val file = getAudioFile(songId)
         return file.exists() && file.length() > 0
@@ -364,6 +376,56 @@ object LocalStorageManager {
         tempFile.renameTo(targetFile)
         Log.i(TAG, "Saved audio file for songId=$songId: ${targetFile.absolutePath} (${targetFile.length()} bytes)")
         return targetFile
+    }
+
+    fun resolveRemoteImageUrl(bucket: ImageBucket, imageKey: String): String {
+        val trimmed = imageKey.trim()
+        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            trimmed
+        } else {
+            val relativeKey = extractRelativeKey(bucket, trimmed)
+            Supabase.client.storage.from(bucket.bucketName).publicUrl(relativeKey)
+        }
+    }
+
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun moveCachedImageToDownloads(bucket: ImageBucket, imageKey: String): File? {
+        if (imageKey.isBlank()) return null
+        val existing = findExistingDownloadedImageFile(bucket, imageKey)
+        if (existing != null) return existing
+
+        val ctx = appContext ?: return null
+        return try {
+            val diskCache = coil.Coil.imageLoader(ctx).diskCache ?: return null
+            val trimmed = imageKey.trim()
+            val candidateKeys = linkedSetOf(
+                resolveRemoteImageUrl(bucket, trimmed),
+                if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
+                else Supabase.client.storage.from(bucket.bucketName).publicUrl(trimmed)
+            )
+
+            for (cacheKey in candidateKeys) {
+                var movedFile: File? = null
+                diskCache.openSnapshot(cacheKey)?.use { snapshot ->
+                    val cachedDataFile = snapshot.data.toFile()
+                    if (cachedDataFile.exists() && cachedDataFile.length() > 0) {
+                        movedFile = cachedDataFile.inputStream().use { input ->
+                            saveImageFile(bucket, imageKey, input)
+                        }
+                    }
+                }
+                val resultFile = movedFile
+                if (resultFile != null && resultFile.exists() && resultFile.length() > 0) {
+                    runCatching { diskCache.remove(cacheKey) }
+                    Log.i(TAG, "Moved cached image from Coil diskCache to downloads: ${resultFile.absolutePath}")
+                    return resultFile
+                }
+            }
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed moving cached image to downloads for $imageKey: ${e.message}")
+            null
+        }
     }
 
     fun saveImageFile(bucket: ImageBucket, imageKey: String, inputStream: InputStream): File {

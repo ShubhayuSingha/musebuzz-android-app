@@ -1739,6 +1739,27 @@ object AudioPlayerManager {
         }
     }
 
+    fun onDownloadsRemoved(deletedSongIds: Set<String>) {
+        if (deletedSongIds.isEmpty()) return
+        val controller = mediaController ?: return
+        scope.launch(Dispatchers.Main) {
+            if (controller.mediaItemCount > 1) {
+                val nextItem = controller.getMediaItemAt(1)
+                if (nextItem.mediaId in deletedSongIds) {
+                    val preloadedUri = nextItem.localConfiguration?.uri?.toString() ?: ""
+                    if (preloadedUri.startsWith("file:")) {
+                        val nextTrack = getNextTrack()
+                        if (nextTrack != null && nextTrack.song.id == nextItem.mediaId) {
+                            Log.i("AudioPlayerManager", "onDownloadsRemoved: Refreshing preloaded MediaItem to remote URI for ${nextItem.mediaId}")
+                            controller.removeMediaItem(1)
+                            controller.addMediaItem(1, buildExoMediaItem(nextTrack))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun playTrackInternal(track: AudioTrack) {
         isFlushingFinalSession = false
         val controller = mediaController ?: return

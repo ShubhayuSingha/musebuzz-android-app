@@ -72,6 +72,27 @@ interface AlbumDao {
 
     @Query("DELETE FROM albums WHERE id = :albumId")
     suspend fun deleteAlbum(albumId: String)
+
+    @Query("UPDATE albums SET local_image_path = NULL WHERE image_path = :imagePath")
+    suspend fun clearLocalImagePathByImagePath(imagePath: String)
+
+    @Query("""
+        SELECT COUNT(*) FROM albums a
+        LEFT JOIN saved_albums sa ON a.id = sa.album_id
+        LEFT JOIN downloaded_collections dc ON dc.parent_type = 'album' AND dc.parent_id = a.id
+        WHERE a.image_path = :imagePath
+          AND (
+              sa.is_downloaded = 1
+              OR dc.id IS NOT NULL
+              OR EXISTS(SELECT 1 FROM songs s WHERE s.album_id = a.id AND s.is_downloaded = 1)
+              OR EXISTS(
+                  SELECT 1 FROM songs s
+                  INNER JOIN download_queue dq ON dq.song_id = s.id
+                  WHERE s.album_id = a.id AND dq.status IN ('QUEUED', 'DOWNLOADING', 'PAUSED')
+              )
+          )
+    """)
+    suspend fun countActiveDownloadedReferencesForAlbumImage(imagePath: String): Int
 }
 
 @Dao
@@ -157,6 +178,20 @@ interface PlaylistDao {
 
     @Query("DELETE FROM playlist_songs WHERE playlist_id = :playlistId")
     suspend fun clearPlaylistSongs(playlistId: String)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM playlist_songs WHERE playlist_id = :playlistId AND song_id = :songId)")
+    suspend fun isSongInPlaylist(playlistId: String, songId: String): Boolean
+
+    @Query("UPDATE playlists SET local_image_path = NULL WHERE id = :playlistId")
+    suspend fun clearLocalImagePath(playlistId: String)
+
+    @Query("""
+        SELECT COUNT(*) FROM playlists p
+        LEFT JOIN downloaded_collections dc ON dc.parent_type = 'playlist' AND dc.parent_id = p.id
+        WHERE p.image_path = :imagePath
+          AND (p.is_downloaded = 1 OR dc.id IS NOT NULL)
+    """)
+    suspend fun countDownloadedPlaylistsByImagePath(imagePath: String): Int
 
     @Query("UPDATE playlist_songs SET playlist_id = :newPlaylistId WHERE playlist_id = :oldPlaylistId")
     suspend fun updatePlaylistIdForSongs(oldPlaylistId: String, newPlaylistId: String)
@@ -395,6 +430,17 @@ interface GeneratedPlaylistDao {
     @Query("UPDATE generated_playlists SET is_downloaded = 0")
     suspend fun markAllMixesUnDownloaded()
 
+    @Query("UPDATE generated_playlists SET is_downloaded = :isDownloaded WHERE id = :mixId")
+    suspend fun updateMixDownloaded(mixId: String, isDownloaded: Boolean)
+
+    @Query("""
+        SELECT COUNT(*) FROM generated_playlists gp
+        LEFT JOIN downloaded_collections dc ON dc.parent_type = 'mix' AND dc.parent_id = gp.id
+        WHERE gp.image_url = :imageUrl
+          AND (gp.is_downloaded = 1 OR dc.id IS NOT NULL)
+    """)
+    suspend fun countDownloadedMixesByImageUrl(imageUrl: String): Int
+
     @Query("DELETE FROM generated_playlists WHERE id = :mixId")
     suspend fun deleteMix(mixId: String)
 }
@@ -530,8 +576,17 @@ interface DownloadQueueDao {
     @Query("SELECT * FROM download_queue WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 1")
     suspend fun getNextQueuedItem(): DownloadQueueEntity?
 
-    @Query("SELECT * FROM download_queue WHERE song_id = :songId")
-    suspend fun getItem(songId: String): DownloadQueueEntity?
+    @Query("SELECT * FROM download_queue WHERE song_id = :songId AND parent_type = :parentType AND parent_id = :parentId LIMIT 1")
+    suspend fun getItem(songId: String, parentType: String, parentId: String): DownloadQueueEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM download_queue WHERE song_id = :songId AND parent_type = :parentType AND parent_id = :parentId)")
+    suspend fun exists(songId: String, parentType: String, parentId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM download_queue WHERE song_id = :songId AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED') AND NOT (parent_type = :excludeParentType AND parent_id = :excludeParentId))")
+    suspend fun hasOtherPendingEntriesForSong(songId: String, excludeParentType: String, excludeParentId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM download_queue WHERE song_id = :songId AND status IN ('QUEUED', 'DOWNLOADING', 'PAUSED'))")
+    suspend fun hasAnyPendingEntryForSong(songId: String): Boolean
 
     @Query("SELECT * FROM download_queue")
     fun getAllQueueFlow(): Flow<List<DownloadQueueEntity>>
@@ -542,14 +597,14 @@ interface DownloadQueueDao {
     @Query("SELECT * FROM download_queue WHERE parent_type = :parentType AND parent_id = :parentId")
     suspend fun getQueueForParent(parentType: String, parentId: String): List<DownloadQueueEntity>
 
-    @Query("UPDATE download_queue SET status = :status, bytes_downloaded = :bytesDownloaded, total_bytes = :totalBytes WHERE song_id = :songId")
-    suspend fun updateProgress(songId: String, status: String, bytesDownloaded: Long, totalBytes: Long)
+    @Query("UPDATE download_queue SET status = :status, bytes_downloaded = :bytesDownloaded, total_bytes = :totalBytes WHERE song_id = :songId AND parent_type = :parentType AND parent_id = :parentId")
+    suspend fun updateProgress(songId: String, parentType: String, parentId: String, status: String, bytesDownloaded: Long, totalBytes: Long)
 
-    @Query("UPDATE download_queue SET status = :status, error_message = :error WHERE song_id = :songId")
-    suspend fun updateStatus(songId: String, status: String, error: String? = null)
+    @Query("UPDATE download_queue SET status = :status, error_message = :error WHERE song_id = :songId AND parent_type = :parentType AND parent_id = :parentId")
+    suspend fun updateStatus(songId: String, parentType: String, parentId: String, status: String, error: String? = null)
 
-    @Query("DELETE FROM download_queue WHERE song_id = :songId")
-    suspend fun remove(songId: String)
+    @Query("DELETE FROM download_queue WHERE song_id = :songId AND parent_type = :parentType AND parent_id = :parentId")
+    suspend fun remove(songId: String, parentType: String, parentId: String)
 
     @Query("DELETE FROM download_queue WHERE parent_type = :parentType AND parent_id = :parentId")
     suspend fun removeForParent(parentType: String, parentId: String)

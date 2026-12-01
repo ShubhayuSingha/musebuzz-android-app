@@ -636,17 +636,25 @@ object LibraryManager {
                     )
                 )
 
+                // Keep Room playlist_songs in sync immediately (no auto-download; user taps Sync manually)
+                context?.let { ctx ->
+                    MuseBuzzDatabase.getInstance(ctx).playlistDao().insertPlaylistSong(
+                        com.musebuzz.app.data.local.entities.PlaylistSongEntity(
+                            playlist_id = playlistId,
+                            song_id = songId,
+                            song_order = nextOrder,
+                            created_at = Instant.now().toString(),
+                            sync_status = SyncStatus.SYNCED
+                        )
+                    )
+                }
+
                 withContext(Dispatchers.Main) {
                     AudioPlayerManager.syncPlaylistQueue(
                         songId = songId,
                         playlistId = playlistId,
                         action = "add"
                     )
-                }
-
-                // If playlist is marked as downloaded, automatically download the new song!
-                if (DownloadManager.isParentDownloaded("playlist", playlistId)) {
-                    DownloadManager.downloadSongById(songId, parentType = "playlist", parentId = playlistId)
                 }
 
                 context?.let { ctx ->
@@ -696,6 +704,10 @@ object LibraryManager {
                     }
                 }
 
+                context?.let { ctx ->
+                    MuseBuzzDatabase.getInstance(ctx).playlistDao().removePlaylistSong(playlistId, songId)
+                }
+
                 withContext(Dispatchers.Main) {
                     AudioPlayerManager.syncPlaylistQueue(
                         songId = songId,
@@ -704,10 +716,8 @@ object LibraryManager {
                     )
                 }
 
-                // If playlist is downloaded, remove download reference for this song
-                if (DownloadManager.isParentDownloaded("playlist", playlistId)) {
-                    DownloadManager.removeSongDownload(songId, parentType = "playlist", parentId = playlistId)
-                }
+                // Always remove any queue/download reference for this song from this playlist and clean up if unreferenced
+                DownloadManager.removeSongDownload(songId, parentType = "playlist", parentId = playlistId)
 
                 context?.let { ctx ->
                     withContext(Dispatchers.Main) {

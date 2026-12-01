@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
 import com.musebuzz.app.data.models.MediaItem
@@ -42,9 +43,7 @@ fun getFallbackSvg(type: MediaType): String {
 fun AlbumPlaylistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
     val context = LocalContext.current
     val fallbackAsset = getFallbackSvg(item.type)
-    val isOnline = com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()
-    val isRemoteUrl = item.imageUrl?.startsWith("http://") == true || item.imageUrl?.startsWith("https://") == true
-    val imageSource = if (!item.imageUrl.isNullOrBlank() && (isOnline || !isRemoteUrl)) item.imageUrl else fallbackAsset
+    val imageSource = if (!item.imageUrl.isNullOrBlank()) item.imageUrl else fallbackAsset
 
     val downloadedParents by com.musebuzz.app.data.local.DownloadManager.downloadedParents.collectAsState()
     val isDownloaded = remember(downloadedParents, item.type, item.id) {
@@ -63,7 +62,7 @@ fun AlbumPlaylistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
                 .clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
         ) {
-            AsyncImage(
+            SubcomposeAsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(imageSource)
                     .decoderFactory(SvgDecoder.Factory())
@@ -71,7 +70,18 @@ fun AlbumPlaylistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
                     .build(),
                 contentDescription = item.title,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+                contentScale = ContentScale.Crop,
+                error = {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(fallbackAsset)
+                            .decoderFactory(SvgDecoder.Factory())
+                            .build(),
+                        contentDescription = item.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
             )
 
             if (isDownloaded) {
@@ -111,9 +121,7 @@ fun AlbumPlaylistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
 fun ArtistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
     val context = LocalContext.current
     val fallbackAsset = getFallbackSvg(MediaType.ARTIST)
-    val isOnline = com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()
-    val isRemoteUrl = item.imageUrl?.startsWith("http://") == true || item.imageUrl?.startsWith("https://") == true
-    val imageSource = if (!item.imageUrl.isNullOrBlank() && (isOnline || !isRemoteUrl)) item.imageUrl else fallbackAsset
+    val imageSource = if (!item.imageUrl.isNullOrBlank()) item.imageUrl else fallbackAsset
 
     Column(
         modifier = Modifier
@@ -122,7 +130,7 @@ fun ArtistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
             .padding(bottom = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        AsyncImage(
+        SubcomposeAsyncImage(
             model = ImageRequest.Builder(context)
                 .data(imageSource)
                 .decoderFactory(SvgDecoder.Factory())
@@ -133,7 +141,18 @@ fun ArtistCard(item: MediaItem, onClick: (MediaItem) -> Unit) {
                 .size(140.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentScale = ContentScale.Crop
+            contentScale = ContentScale.Crop,
+            error = {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(fallbackAsset)
+                        .decoderFactory(SvgDecoder.Factory())
+                        .build(),
+                    contentDescription = item.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -191,7 +210,7 @@ fun LibraryMediaCard(
         horizontalAlignment = if (item.type == MediaType.ARTIST) Alignment.CenterHorizontally else Alignment.Start
     ) {
         Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
-            AsyncImage(
+            SubcomposeAsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(imageSource)
                     .decoderFactory(SvgDecoder.Factory())
@@ -202,7 +221,18 @@ fun LibraryMediaCard(
                     .fillMaxSize()
                     .clip(if (item.type == MediaType.ARTIST) CircleShape else RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentScale = ContentScale.Crop
+                contentScale = ContentScale.Crop,
+                error = {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(fallbackAsset)
+                            .decoderFactory(SvgDecoder.Factory())
+                            .build(),
+                        contentDescription = item.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
             )
 
             if (effectiveDownloaded) {

@@ -18,7 +18,6 @@ import com.musebuzz.app.data.Supabase
 import com.musebuzz.app.data.local.*
 import com.musebuzz.app.data.models.Song
 import io.github.jan.supabase.postgrest.from
-import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -122,6 +121,7 @@ class MusicDownloadService : Service() {
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
         // Content Intent: Tapping notification opens app and navigates to the active collection
         val tapIntent = Intent(this, MainActivity::class.java).apply {
@@ -251,15 +251,27 @@ class MusicDownloadService : Service() {
                 val isCollectionActive = col != null || DownloadManager.isParentDownloaded(parentType, parentId)
                 if (!isCollectionActive) {
                     Log.i(TAG, "Parent $parentType:$parentId was cancelled. Discarding song $songId")
-                    queueDao.remove(songId)
-                    DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    queueDao.remove(songId, parentType, parentId)
+                    if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    }
                     continue
                 }
 
                 // Check if collection is paused
                 if (col?.status == "PAUSED") {
                     Log.i(TAG, "Parent $parentType:$parentId is PAUSED. Pausing song $songId")
-                    queueDao.updateStatus(songId, "PAUSED")
+                    queueDao.updateStatus(songId, parentType, parentId, "PAUSED")
+                    continue
+                }
+
+                // Check collection membership before starting download (in case user removed song while queued)
+                if (!DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                    Log.i(TAG, "Song $songId was removed from $parentType:$parentId before download. Discarding queue entry.")
+                    queueDao.remove(songId, parentType, parentId)
+                    if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    }
                     continue
                 }
 
@@ -268,7 +280,7 @@ class MusicDownloadService : Service() {
                 val parentTotal = if (col != null && col.total_songs > 0) col.total_songs else (totalCompletedInSession + remainingInQueue)
                 val parentDone = (parentTotal - remainingInQueue).coerceAtLeast(0)
 
-                queueDao.updateStatus(songId, "DOWNLOADING")
+                queueDao.updateStatus(songId, parentType, parentId, "DOWNLOADING")
                 DownloadManager.updateSongState(songId, DownloadStatus.Progress(0f, 0L, 0L))
 
                 try {
@@ -296,7 +308,7 @@ class MusicDownloadService : Service() {
                     }
 
                     if (song == null) {
-                        queueDao.updateStatus(songId, "FAILED", "Metadata unavailable")
+                        queueDao.updateStatus(songId, parentType, parentId, "FAILED", "Metadata unavailable")
                         DownloadManager.updateSongState(songId, DownloadStatus.Failed("Metadata unavailable"))
                         continue
                     }
@@ -328,10 +340,24 @@ class MusicDownloadService : Service() {
                     var success = false
                     var attempts = 0
                     while (!success && attempts < 3 && isActive) {
+                        val currentColCheck = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                        if (currentColCheck?.status == "PAUSED" ||
+                            !DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)
+                        ) {
+                            break
+                        }
                         attempts++
                         try {
                             success = DownloadManager.downloadSongInternal(song, parentType, parentId)
-                            if (!success && attempts < 3) delay(1000)
+                            if (!success && attempts < 3) {
+                                val afterCol = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                                if (afterCol?.status == "PAUSED" ||
+                                    !DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)
+                                ) {
+                                    break
+                                }
+                                delay(1000)
+                            }
                         } catch (e: Exception) {
                             Log.w(TAG, "Download attempt $attempts failed for ${song.title}: ${e.message}")
                             if (attempts < 3) delay(1000) else throw e
@@ -339,47 +365,44 @@ class MusicDownloadService : Service() {
                     }
 
                     val currentCol = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                    if (currentCol?.status == "PAUSED") {
+                        Log.i(TAG, "Parent $parentType:$parentId paused mid-download for $songId")
+                        queueDao.updateStatus(songId, parentType, parentId, "PAUSED")
+                        continue
+                    }
+
                     val stillActive = currentCol != null || DownloadManager.isParentDownloaded(parentType, parentId)
-                    if (!stillActive) {
-                        Log.i(TAG, "Parent $parentType:$parentId cancelled mid-download. Discarding $songId")
-                        queueDao.remove(songId)
-                        DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                    if (!stillActive || !DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                        Log.i(TAG, "Song $songId or parent $parentType:$parentId removed/cancelled mid-download. Discarding queue entry.")
+                        queueDao.remove(songId, parentType, parentId)
+                        if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                            DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                        }
                         continue
                     }
 
                     if (success) {
-                        queueDao.updateStatus(songId, "COMPLETED")
+                        queueDao.updateStatus(songId, parentType, parentId, "COMPLETED")
                         DownloadManager.updateSongState(songId, DownloadStatus.Completed)
                         totalCompletedInSession++
-
-                        // Pre-cache artwork in Coil disk cache
-                        try {
-                            val albumId = song.albumId
-                            val album = if (!albumId.isNullOrBlank()) db.albumDao().getAlbumById(albumId) else null
-                            val imgPath = album?.image_path
-                            if (!imgPath.isNullOrBlank()) {
-                                val imgUrl = if (imgPath.startsWith("http://") || imgPath.startsWith("https://")) {
-                                    imgPath
-                                } else {
-                                    Supabase.client.storage.from("images").publicUrl(imgPath)
-                                }
-                                val imageRequest = coil.request.ImageRequest.Builder(applicationContext)
-                                    .data(imgUrl)
-                                    .diskCachePolicy(coil.request.CachePolicy.ENABLED)
-                                    .build()
-                                coil.Coil.imageLoader(applicationContext).execute(imageRequest)
-                            }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Artwork pre-cache failed for song $songId: ${e.message}")
-                        }
                     } else {
-                        queueDao.updateStatus(songId, "FAILED", "Stream error")
+                        queueDao.updateStatus(songId, parentType, parentId, "FAILED", "Stream error")
                         DownloadManager.updateSongState(songId, DownloadStatus.Failed("Download failed"))
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error downloading song $songId: ${e.message}", e)
-                    queueDao.updateStatus(songId, "FAILED", e.message)
-                    DownloadManager.updateSongState(songId, DownloadStatus.Failed(e.message ?: "Download error"))
+                    val errCol = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)
+                    if (errCol?.status == "PAUSED") {
+                        queueDao.updateStatus(songId, parentType, parentId, "PAUSED")
+                    } else if (!DownloadManager.isSongStillInCollectionAndQueued(songId, parentType, parentId)) {
+                        queueDao.remove(songId, parentType, parentId)
+                        if (!queueDao.hasAnyPendingEntryForSong(songId) && !LocalStorageManager.isAudioDownloaded(songId)) {
+                            DownloadManager.updateSongState(songId, DownloadStatus.Idle)
+                        }
+                    } else {
+                        queueDao.updateStatus(songId, parentType, parentId, "FAILED", e.message)
+                        DownloadManager.updateSongState(songId, DownloadStatus.Failed(e.message ?: "Download error"))
+                    }
                 }
 
                 val endCol = db.downloadedCollectionDao().getCollectionByParent(parentType, parentId)

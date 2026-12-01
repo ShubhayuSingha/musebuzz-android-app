@@ -44,20 +44,23 @@ fun HomeScreen(
     val newestAlbums by viewModel.newestAlbums.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isOnline by NetworkMonitor.isOnline.collectAsState()
+    val downloadedParents by com.musebuzz.app.data.local.DownloadManager.downloadedParents.collectAsState()
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                if (!isOnline) {
-                    viewModel.refreshFromRoom()
-                }
+                viewModel.refreshFromRoom()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    LaunchedEffect(downloadedParents) {
+        viewModel.refreshFromRoom()
     }
 
     var isRefreshing by remember { mutableStateOf(false) }

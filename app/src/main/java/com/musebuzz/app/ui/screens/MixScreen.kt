@@ -87,6 +87,7 @@ fun MixScreen(
     var showBottomSheet by remember { mutableStateOf(false) }
     var selectedTrackItem by remember { mutableStateOf<MixTrackItem?>(null) }
     var showCellularDialog by remember { mutableStateOf(false) }
+    var pendingCellularAction by remember { mutableStateOf(DownloadManager.WifiDownloadAction.DOWNLOAD) }
 
     var isRefreshing by remember { mutableStateOf(false) }
     var isSaved by remember { mutableStateOf(false) }
@@ -375,6 +376,7 @@ fun MixScreen(
                                                         if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
                                                             android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to download.", android.widget.Toast.LENGTH_SHORT).show()
                                                         } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                                                            pendingCellularAction = DownloadManager.WifiDownloadAction.DOWNLOAD
                                                             showCellularDialog = true
                                                         } else {
                                                             activeDialogType = CollectionDialogType.DOWNLOAD_CONFIRM
@@ -684,7 +686,14 @@ fun MixScreen(
                 DownloadManager.pauseCollectionDownload("mix", mixId)
             },
             onResumeDownload = {
-                DownloadManager.resumeCollectionDownload("mix", mixId)
+                if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
+                    android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to resume.", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                    pendingCellularAction = DownloadManager.WifiDownloadAction.RESUME
+                    showCellularDialog = true
+                } else {
+                    DownloadManager.resumeCollectionDownload("mix", mixId)
+                }
             },
             onStopAndKeepDownloaded = {
                 DownloadManager.stopAndKeepDownloaded("mix", mixId)
@@ -706,11 +715,18 @@ fun MixScreen(
                 )
             },
             onSyncDownload = {
-                DownloadManager.syncCollectionDownload(
-                    parentType = "mix",
-                    parentId = mixId,
-                    songs = allMixSongs
-                )
+                if (!com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyOnline()) {
+                    android.widget.Toast.makeText(appContext, "You are offline. Connect to internet to sync.", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (com.musebuzz.app.data.local.NetworkMonitor.isCurrentlyCellular() && !com.musebuzz.app.data.local.NetworkMonitor.isCellularDownloadsAllowed(appContext)) {
+                    pendingCellularAction = DownloadManager.WifiDownloadAction.SYNC
+                    showCellularDialog = true
+                } else {
+                    DownloadManager.syncCollectionDownload(
+                        parentType = "mix",
+                        parentId = mixId,
+                        songs = allMixSongs
+                    )
+                }
             }
         )
 
@@ -723,11 +739,25 @@ fun MixScreen(
                         com.musebuzz.app.data.local.NetworkMonitor.setCellularDownloadsAllowed(true, appContext)
                     }
                     val songsList = uiState.songs.map { it.song }
-                    DownloadManager.toggleParentDownload(
-                        parentType = "mix",
-                        parentId = mixId,
-                        songs = songsList
-                    )
+                    when (pendingCellularAction) {
+                        DownloadManager.WifiDownloadAction.DOWNLOAD -> {
+                            DownloadManager.toggleParentDownload(
+                                parentType = "mix",
+                                parentId = mixId,
+                                songs = songsList
+                            )
+                        }
+                        DownloadManager.WifiDownloadAction.SYNC -> {
+                            DownloadManager.syncCollectionDownload(
+                                parentType = "mix",
+                                parentId = mixId,
+                                songs = songsList
+                            )
+                        }
+                        DownloadManager.WifiDownloadAction.RESUME -> {
+                            DownloadManager.resumeCollectionDownload("mix", mixId)
+                        }
+                    }
                 },
                 onWaitForWifi = {
                     showCellularDialog = false
@@ -735,7 +765,8 @@ fun MixScreen(
                     DownloadManager.queueForWifi(
                         parentType = "mix",
                         parentId = mixId,
-                        songs = songsList
+                        songs = songsList,
+                        action = pendingCellularAction
                     )
                     android.widget.Toast.makeText(appContext, "Download will start when connected to Wi-Fi", android.widget.Toast.LENGTH_SHORT).show()
                 }

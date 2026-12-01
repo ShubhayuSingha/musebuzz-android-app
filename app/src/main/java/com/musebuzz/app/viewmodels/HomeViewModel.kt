@@ -72,10 +72,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshFromRoom() {
+        if (_isLoading.value) return
         viewModelScope.launch {
             val db = MuseBuzzDatabase.getInstance(getApplication())
             val currentUser = Supabase.client.auth.currentUserOrNull()
-            val userId = currentUser?.id
+            val userId = currentUser?.id ?: LocalStorageManager.getActiveLocalUserId(getApplication())
             withContext(Dispatchers.IO) {
                 try {
                     loadFromRoom(db, userId)
@@ -532,7 +533,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     title = mix.title,
                     subtitle = mix.description ?: "Mix • Made for you",
                     type = MediaType.MIX,
-                    imageUrl = mix.imageUrl
+                    imageUrl = LocalStorageManager.resolveImageUri(ImageBucket.ALBUMS, mix.imageUrl)
                 )
             }
 

@@ -24,6 +24,8 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
+            android:alwaysRetainTaskState="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.Test"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"

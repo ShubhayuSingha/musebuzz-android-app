@@ -190,7 +190,18 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
+        val sessionActivityIntent = Intent(this, com.musebuzz.app.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val sessionActivityPendingIntent = android.app.PendingIntent.getActivity(
+            this,
+            1001,
+            sessionActivityIntent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
         mediaSession = MediaSession.Builder(this, forwardingPlayer)
+            .setSessionActivity(sessionActivityPendingIntent)
             .setCallback(sessionCallback)
             .setBitmapLoader(CoilBitmapLoader(this))
             .build()
